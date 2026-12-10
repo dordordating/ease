@@ -1,12 +1,11 @@
 import { readLegacyWorkspace, readSyncedWorkspace, writeSyncedWorkspace } from "./ease-api.js";
 import { localeNames } from "./locales.js";
-import { getGoogleAccount, googleAccountStorageKey } from "./providers.js";
 import { vaultSessionStorageKey } from "./vault-session.js";
 import { defaultTodo, restoreTodo } from "./todo-store.js";
 import { restoreSpaces } from "./spaces-store.js";
 import { restoreShopping } from "./shopping-store.js";
 import { defaultHome, normalizeHome } from "./home-store.js";
-import { importedGuestWorkspace, legacyWorkspaceSyncStorageKey, workspaceStore } from "./workspace-accounts.js";
+import { accountStorageKey, getWorkspaceAccount, importedGuestWorkspace, legacyWorkspaceSyncStorageKey, workspaceStore } from "./workspace-accounts.js";
 import {
   decryptWorkspaceSnapshot, encryptWorkspaceSnapshot, importWorkspaceAccountKey
 } from "./workspace-sync-crypto.js";
@@ -49,8 +48,9 @@ function portableWorkspace(workspace) {
   snapshot.home = normalizeHome(snapshot.home);
   if (serialized(snapshot.home) === serialized(defaultHome)) delete snapshot.home;
   const { labels, layout, ...tasks } = snapshot.todo;
-  snapshot.todo = { ...tasks, ...(labels?.length ? { labels } : {}), ...(layout === "stacked" ? { layout } : {}) };
-  if (!tasks.items.length && !tasks.dailyTime && !tasks.retentionDays && !labels?.length && layout !== "stacked") delete snapshot.todo;
+  const savedLayout = ["stacked", "tabs"].includes(layout);
+  snapshot.todo = { ...tasks, ...(labels?.length ? { labels } : {}), ...(savedLayout && { layout }) };
+  if (!tasks.items.length && !tasks.dailyTime && !tasks.retentionDays && !labels?.length && !savedLayout) delete snapshot.todo;
   if (!snapshot.spaces.length) delete snapshot.spaces;
   if (!snapshot.shopping.length) delete snapshot.shopping;
   if (snapshot.calendar.showTasks === true) {
@@ -121,7 +121,7 @@ function localWorkspace(snapshot, current) {
 }
 
 async function requireAccount(accountId) {
-  if ((await getGoogleAccount())?.id !== accountId) throw new SyncError("syncSignInRequired");
+  if ((await getWorkspaceAccount())?.id !== accountId) throw new SyncError("syncSignInRequired");
 }
 
 async function allMetadata() {
@@ -142,7 +142,7 @@ async function writeMetadata(accountId, metadata) {
 }
 
 async function status() {
-  const accountId = (await getGoogleAccount())?.id;
+  const accountId = (await getWorkspaceAccount())?.id;
   if (!accountId) return { kind: "guest" };
   const metadata = await readMetadata(accountId);
   return {
@@ -257,7 +257,7 @@ export function registerWorkspaceSyncHandlers(queueWorkspace) {
   }
 
   async function act(action, accountId) {
-    accountId ??= (await getGoogleAccount())?.id;
+    accountId ??= (await getWorkspaceAccount())?.id;
     if (!accountId) throw new SyncError("syncSignInRequired");
     await requireAccount(accountId);
     const metadata = await readMetadata(accountId);
@@ -282,12 +282,12 @@ export function registerWorkspaceSyncHandlers(queueWorkspace) {
       }
       automaticPending = true;
       queue(async () => {
-        const accountId = (await getGoogleAccount())?.id;
+        const accountId = (await getWorkspaceAccount())?.id;
         if (!accountId) return;
         try {
           await act("sync", accountId);
         } catch (error) {
-          if ((await getGoogleAccount())?.id !== accountId) return;
+          if ((await getWorkspaceAccount())?.id !== accountId) return;
           const metadata = await readMetadata(accountId);
           const code = safeErrors.has(error?.code) ? error.code : "syncUnavailable";
           if (metadata.error !== code) await writeMetadata(accountId, { ...metadata, error: code });
@@ -305,8 +305,7 @@ export function registerWorkspaceSyncHandlers(queueWorkspace) {
   chrome.alarms?.onAlarm.addListener(alarm => { if (alarm.name === wakeAlarm) schedule(0); });
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== "local") return;
-    const account = changes[googleAccountStorageKey];
-    if (account && account.oldValue?.id !== account.newValue?.id) schedule(0);
+    if (changes[accountStorageKey]) schedule(0);
     else if (changes[storageKey]) schedule();
   });
   chrome.runtime.onMessage.addListener((message, sender, respond) => {

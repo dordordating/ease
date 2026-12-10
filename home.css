@@ -470,11 +470,11 @@ body[data-surface="panel"] .app:has(.home-screen) > :is(header, .workspace) {
 }
 
 .assistant-answer-heading h3 {
+  flex: 1;
   font-size: 11.5px;
 }
 
 .assistant-answer-heading .icon-button {
-  margin-inline-start: auto;
   block-size: 24px;
   inline-size: 24px;
 }
@@ -841,8 +841,11 @@ body[data-surface="panel"] .app:has(.home-screen) > :is(header, .workspace) {
 }
 
 .home-widget-item small {
+  min-inline-size: 0;
+  overflow: hidden;
   margin-inline-start: auto;
   color: var(--quiet);
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
@@ -934,7 +937,7 @@ body[data-surface="panel"] .app:has(.home-screen) > :is(header, .workspace) {
   pointer-events: none;
 }
 
-.home-widget-toggle, .home-widget-move {
+.home-widget-toggle, .home-widget-move, .home-widget-actions {
   display: flex;
   align-items: center;
   gap: 5px;
@@ -996,14 +999,67 @@ body[data-surface="panel"] .app:has(.home-screen) > :is(header, .workspace) {
   gap: 1px;
 }
 
-.home-widget-move .icon-button {
+.home-widget-actions {
+  gap: 7px;
+}
+
+.home-widget-actions > .home-widget-switch { margin-inline-start: 0; }
+
+.home-widget-actions .icon-button {
   inline-size: 22px;
   block-size: 24px;
 }
 
-.home-widget-move svg {
+.home-widget-actions svg {
   inline-size: 14px;
   block-size: 14px;
+}
+
+.home-preview-toggle[aria-expanded="true"] {
+  background: var(--accent-wash);
+  color: var(--accent);
+}
+
+.home-preview-panel {
+  display: grid;
+  grid-column: 1 / -1;
+  gap: 7px;
+  min-inline-size: 0;
+  padding: 7px 3px 3px;
+  border-block-start: 1px solid var(--stroke-subtle);
+}
+
+.home-preview-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: end;
+}
+
+.home-preview-fields label {
+  display: grid;
+  flex: 1 1 140px;
+  gap: 3px;
+  min-inline-size: 0;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 650;
+}
+
+.home-preview-fields .home-preview-size { flex: 0 1 86px; }
+.home-preview-fields select { inline-size: 100%; }
+
+.home-preview-caption {
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 650;
+}
+
+.home-preview-sample {
+  min-inline-size: 0;
+  padding: 5px;
+  border-radius: 9px;
+  background: var(--subtle);
 }
 
 .home-history-button[aria-expanded="true"] {

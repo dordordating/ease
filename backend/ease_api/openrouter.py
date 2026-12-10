@@ -5,10 +5,13 @@ import json
 import re
 import unicodedata
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass
+from decimal import Decimal
 
 import httpx
 
+from .api_costs import CostRequest, ProviderAttempt, observe_error_receipt
 
 OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
 _RESPONSE_LIMIT = 256 * 1024
@@ -114,7 +117,8 @@ def _object_with_optional_learning(pairs: list[tuple[str, object]]) -> dict[str,
 
 def _load_json(value: str | bytes, *, with_learning: bool = False) -> object:
     try:
-        return json.loads(value, object_pairs_hook=_object_with_optional_learning if with_learning else _unique_object)
+        return json.loads(value, parse_float=Decimal,
+                          object_pairs_hook=_object_with_optional_learning if with_learning else _unique_object)
     except (ValueError, UnicodeError, RecursionError):
         raise OpenRouterRejected("Translation response is not valid JSON") from None
 
@@ -222,11 +226,14 @@ def _read_learning(value: object, source: str, target: str, notes_language: str)
 
 
 def _read_translation(
-    response: bytes, original: str, *, source: str = "auto", target: str = "", notes_language: str | None = None
+    response: bytes, original: str, *, source: str = "auto", target: str = "", notes_language: str | None = None,
+    attempt: ProviderAttempt | None = None,
 ) -> OpenRouterTranslation:
     payload = _load_json(response)
     if not isinstance(payload, dict):
         raise OpenRouterRejected("Translation response has an unexpected shape")
+    if attempt is not None:
+        attempt.observe(payload)
     if payload.get("error"):
         raise OpenRouterUnavailable("Translation provider is unavailable")
 
@@ -290,6 +297,7 @@ async def translate_with_openrouter(
     max_tokens: int,
     *,
     notes_language: str | None = None,
+    cost_request: CostRequest | None = None,
 ) -> OpenRouterTranslation:
     if not api_key or not model:
         raise OpenRouterUnavailable("Translation provider is not configured")
@@ -331,23 +339,25 @@ async def translate_with_openrouter(
         "response_format": {"type": "json_object"},
         "provider": {"require_parameters": True},
     }
-    try:
-        async with asyncio.timeout(_TOTAL_TIMEOUT), http_client.stream(
-            "POST",
-            OPENROUTER_ENDPOINT,
-            headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
-            json=body,
-            timeout=_TIMEOUT,
-            follow_redirects=False,
-        ) as response:
-            if not response.is_success:
-                raise OpenRouterUnavailable("Translation provider is unavailable")
-            buffer = bytearray()
-            async for chunk in response.aiter_bytes(chunk_size=16 * 1024):
-                if len(buffer) + len(chunk) > _RESPONSE_LIMIT:
-                    raise OpenRouterRejected("Translation response exceeded the size limit")
-                buffer.extend(chunk)
-    except (httpx.RequestError, TimeoutError):
-        raise OpenRouterUnavailable("Translation provider is unavailable") from None
+    async with cost_request.attempt(model, body) if cost_request else nullcontext() as attempt:
+        try:
+            async with asyncio.timeout(_TOTAL_TIMEOUT), http_client.stream(
+                "POST", OPENROUTER_ENDPOINT,
+                headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+                json=body, timeout=_TIMEOUT, follow_redirects=False,
+            ) as response:
+                if not response.is_success:
+                    await observe_error_receipt(response, attempt)
+                    raise OpenRouterUnavailable("Translation provider is unavailable")
+                buffer = bytearray()
+                async for chunk in response.aiter_bytes(chunk_size=16 * 1024):
+                    if len(buffer) + len(chunk) > _RESPONSE_LIMIT:
+                        raise OpenRouterRejected("Translation response exceeded the size limit")
+                    buffer.extend(chunk)
+        except (httpx.RequestError, TimeoutError):
+            raise OpenRouterUnavailable("Translation provider is unavailable") from None
 
-    return _read_translation(bytes(buffer), text, source=source, target=target, notes_language=notes_language)
+        result = _read_translation(bytes(buffer), text, source=source, target=target, notes_language=notes_language, attempt=attempt)
+        if attempt is not None:
+            attempt.outcome = "ok"
+        return result

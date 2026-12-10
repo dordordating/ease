@@ -2,7 +2,10 @@ import { assistantPort } from "./ease-api.js";
 import { streamAnswerText } from "./assistant-answer-stream.js";
 import { renderAssistantExamples } from "./assistant-examples.js";
 import { prepareAssistantDrafts, renderAssistantDrafts } from "./assistant-actions.js";
-import { beginAssistantHistory, finishAssistantHistory, readAssistantHistory, watchAssistantHistory } from "./assistant-history-store.js";
+import {
+  beginAssistantHistory, dismissAssistantHomeTurn, finishAssistantHistory, isLaterAssistantTurn,
+  readAssistantHistory, watchAssistantHistory
+} from "./assistant-history-store.js";
 import { assistantExamples } from "./home-locales.js";
 import { assistantLimits } from "./home-store.js";
 import { localTaskDay } from "./todo-store.js";
@@ -15,7 +18,7 @@ const sourceInfo = {
   shopping: ["shopping", "shopping"]
 };
 const errors = new Set([
-  "assistantBusy", "assistantLimit", "assistantUnavailable", "assistantInterrupted", "assistantInputError", "assistantSignIn"
+  "assistantBusy", "assistantLimit", "assistantUnavailable", "assistantInterrupted", "assistantInputError", "assistantSignIn", "aiBudgetReached"
 ]);
 const maxTurns = 8;
 const textLimit = (value, limit) => value.slice(0, limit).toWellFormed().trim();
@@ -64,7 +67,7 @@ export function renderHomeAssistant({
   form.append(input, tools, sourceList, hint);
   const status = node("p", "assistant-status");
   status.setAttribute("role", "status");
-  const signIn = button(t("signInGoogle"), "secondary-button assistant-signin", { symbol: "user", onClick: signIntoAssistant });
+  const signIn = button(t("emailAuthContinue"), "secondary-button assistant-signin", { symbol: "user", onClick: signIntoAssistant });
   const access = node("div", "assistant-access");
   access.append(status, signIn);
 
@@ -219,8 +222,22 @@ export function renderHomeAssistant({
     const answer = node("div", "assistant-answer");
     const header = node("div", "assistant-answer-heading");
     const copy = button(t("copy"), "icon-button", { symbol: "copy", iconOnly: true, onClick: () => onCopy(turn.answer) });
+    const dismiss = button(t("assistantDismissFromHome"), "icon-button", { symbol: "close", iconOnly: true, async onClick() {
+      const owner = account;
+      if (!owner || recent !== turn || dismiss.disabled) return;
+      dismiss.disabled = true;
+      try {
+        await dismissAssistantHomeTurn(owner, turn);
+        if (visible && owner === account && !recent && document.activeElement === document.body) input.focus({ preventScroll: true });
+      } catch {
+        if (owner === account && recent === turn) reportError("assistantDismissFailed");
+      } finally {
+        dismiss.disabled = false;
+      }
+    } });
     copy.hidden = true;
-    header.append(glyph("sparkles", "assistant-answer-icon"), node("h3", "", "Ease"), copy);
+    dismiss.hidden = true;
+    header.append(glyph("sparkles", "assistant-answer-icon"), node("h3", "", "Ease"), copy, dismiss);
     const text = node("div", "assistant-answer-text");
     text.dir = "auto";
     const writer = streamAnswerText(text, locale, reducedMotion);
@@ -256,6 +273,7 @@ export function renderHomeAssistant({
         writer.finish(() => {
           working.hidden = true;
           copy.hidden = !turn.answer.trim();
+          dismiss.hidden = false;
           feedback.hidden = !error;
           notice.textContent = error ? t(error) : "";
           renderResult(turn, result);
@@ -427,7 +445,17 @@ export function renderHomeAssistant({
   });
   renderSources();
   const unsubscribeHistory = watchAssistantHistory(event => {
-    if (event?.accountId !== account || !["remove", "clear"].includes(event.change)) return;
+    if (!account || event?.accountId !== account) return;
+    if (event.change === "dismiss-home") {
+      if (!recent) restoreRecent();
+      else if (!isLaterAssistantTurn(recent, event)) {
+        recentRevision += 1;
+        recent = undefined;
+        transcript.replaceChildren();
+      }
+      return;
+    }
+    if (!["remove", "clear"].includes(event.change)) return;
     recentRevision += 1;
     const matches = turn => event.change === "clear" || turn.id === event.id;
     turns = turns.filter(turn => !matches(turn));

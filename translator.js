@@ -29,7 +29,7 @@ const enginePicker = `
     </div>
   </fieldset>
   <div class="translator-cloud-details" hidden>
-    <button type="button" class="secondary-button translator-cloud-sign-in" data-label="translatorOnlineSignInAction" hidden></button>
+    <button type="button" class="secondary-button translator-cloud-sign-in" data-label="emailAuthContinue" hidden></button>
   </div>`;
 
 export function renderTranslator(container, {

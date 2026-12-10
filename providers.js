@@ -1,4 +1,5 @@
-export const googleAccountStorageKey = "easeGoogleAccount";
+import { getWorkspaceAccount } from "./workspace-accounts.js";
+
 export const googleCalendarStorageKey = "easeGoogleCalendar";
 
 const profileScopes = [
@@ -16,21 +17,17 @@ const profileHosts = { origins: ["https://openidconnect.googleapis.com/*"] };
 const calendarHosts = { origins: [...profileHosts.origins, "https://www.googleapis.com/*"] };
 const googleProviderMessage = "ease-google-provider";
 const googleActionHosts = new Map([
-  ["sign-in", profileHosts],
   ["connect-calendar", calendarHosts],
   ["sync-calendar", calendarHosts]
 ]);
-const interactiveGoogleActions = new Set(["sign-in", "connect-calendar"]);
+const interactiveGoogleActions = new Set(["connect-calendar"]);
 const googleErrorKeys = new Set([
   "accountSetup", "accountFailed", "providerUnavailable", "syncFailed", "googleHostDenied", "googleHostPromptFailed",
   "googleChromeAccountRequired", "googleOAuthClientMismatch", "googleOAuthAccessDenied",
   "googleConsentCanceled", "googleOAuthUnavailable", "googleRequestFailed", "googleProfileFailed",
   "googleCalendarFailed", "googleCalendarAccountChanged", "googleWorkerUnavailable", "googleSignOutFailed"
 ]);
-const googleIssueKeys = {
-  account: "easeGoogleAccountIssue",
-  calendar: "easeGoogleCalendarIssue"
-};
+const googleIssueKey = "easeGoogleCalendarIssue";
 const dayLength = 86_400_000;
 
 class GoogleProviderError extends Error {
@@ -45,17 +42,15 @@ export function googleProviderErrorKey(error, fallback) {
 }
 
 export async function getGoogleProviderIssue(kind) {
-  if (!Object.hasOwn(googleIssueKeys, kind) || !chrome.storage.session) return null;
-  const key = googleIssueKeys[kind];
-  const issue = (await chrome.storage.session.get(key))[key];
+  if (kind !== "calendar" || !chrome.storage.session) return null;
+  const issue = (await chrome.storage.session.get(googleIssueKey))[googleIssueKey];
   return issue?.expiresAt > Date.now() && googleErrorKeys.has(issue.code) ? issue.code : null;
 }
 
-async function rememberGoogleIssue(action, code) {
-  const key = googleIssueKeys[action === "sign-in" || action === "sign-out" ? "account" : "calendar"];
+async function rememberGoogleIssue(code) {
   const issue = googleErrorKeys.has(code) ? { code, expiresAt: Date.now() + 5 * 60_000 } : null;
   try {
-    await chrome.storage.session?.set({ [key]: issue });
+    await chrome.storage.session?.set({ [googleIssueKey]: issue });
   } catch {
     // The attempt can still report its result when session storage is unavailable.
   }
@@ -68,10 +63,6 @@ export function googleConfigured() {
 
 async function readStorage(key) {
   return (await chrome.storage.local.get(key))[key];
-}
-
-export async function getGoogleAccount() {
-  return (await readStorage(googleAccountStorageKey)) ?? null;
 }
 
 export async function getGoogleCalendarState() {
@@ -89,19 +80,15 @@ async function requestGoogleHosts(hosts) {
   }
 }
 
-function missingConfiguration(action) {
-  return new GoogleProviderError(action === "sign-in" ? "accountSetup" : "providerUnavailable");
-}
-
 async function providerAction(action, { requestFromPage = false } = {}) {
   const hosts = googleActionHosts.get(action);
   const interactive = interactiveGoogleActions.has(action);
   if (hosts) {
-    if (!googleConfigured()) throw missingConfiguration(action);
+    if (!googleConfigured()) throw new GoogleProviderError("providerUnavailable");
     if (interactive && requestFromPage) {
       const permissionError = await requestGoogleHosts(hosts);
       if (permissionError) {
-        await rememberGoogleIssue(action, permissionError);
+        await rememberGoogleIssue(permissionError);
         throw new GoogleProviderError(permissionError);
       }
     }
@@ -115,14 +102,11 @@ async function providerAction(action, { requestFromPage = false } = {}) {
     throw new GoogleProviderError("googleWorkerUnavailable");
   }
   if (!response?.ok) {
-    const fallback = action === "sign-out" ? "googleSignOutFailed" : "googleWorkerUnavailable";
-    throw new GoogleProviderError(googleProviderErrorKey(response, fallback));
+    throw new GoogleProviderError(googleProviderErrorKey(response, "googleWorkerUnavailable"));
   }
   return response.value;
 }
 
-export const signInGoogle = (options) => providerAction("sign-in", options);
-export const signOutGoogle = () => providerAction("sign-out");
 export const connectGoogleCalendar = (options) => providerAction("connect-calendar", options);
 export const syncGoogleCalendar = () => providerAction("sync-calendar");
 export const disconnectGoogleCalendar = () => providerAction("disconnect-calendar");
@@ -312,41 +296,27 @@ async function verifiedGoogleAccount(token) {
 }
 
 export async function getSilentGoogleProfileToken(accountId) {
-  const existing = await getGoogleAccount();
-  if (!existing || existing.id !== accountId) throw new GoogleProviderError("googleChromeAccountRequired");
+  const existing = await getWorkspaceAccount();
+  if (!existing || existing.auth === "email" || existing.id !== accountId) throw new GoogleProviderError("googleChromeAccountRequired");
   if (!googleConfigured()) throw new GoogleProviderError("accountSetup");
   if (!await chrome.permissions.contains(profileHosts)) throw new GoogleProviderError("googleHostDenied");
   return authorized(profileScopes, false, async (token) => {
     const verified = await verifiedGoogleAccount(token);
-    if (verified.id !== accountId || (await getGoogleAccount())?.id !== accountId) {
+    const current = await getWorkspaceAccount();
+    if (verified.id !== accountId || current?.id !== accountId || current.auth === "email") {
       throw new GoogleProviderError("googleChromeAccountRequired");
     }
     return { token, email: verified.email };
   });
 }
 
-async function fetchAccount(commitAccount) {
-  return authorized(profileScopes, true, async (token) => {
-    const account = await verifiedGoogleAccount(token);
-    await commitAccount(account);
-    return account;
-  });
-}
-
-async function workerAction(action, commitAccount) {
+async function workerAction(action) {
   const hosts = googleActionHosts.get(action);
   if (hosts) {
-    if (!googleConfigured()) throw missingConfiguration(action);
+    if (!googleConfigured()) throw new GoogleProviderError("providerUnavailable");
     if (!await chrome.permissions.contains(hosts)) throw new GoogleProviderError("googleHostDenied");
   }
   switch (action) {
-    case "sign-in":
-      return fetchAccount(commitAccount);
-    case "sign-out":
-      await commitAccount(null);
-      await chrome.storage.local.remove(googleCalendarStorageKey);
-      await chrome.identity.clearAllCachedAuthTokens();
-      return;
     case "connect-calendar":
       return refreshCalendar(true);
     case "sync-calendar":
@@ -375,24 +345,24 @@ export function refreshConnectedGoogleCalendar() {
   });
 }
 
-export function registerGoogleProviderHandlers(commitAccount) {
+export function registerGoogleProviderHandlers() {
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
     if (sender.id !== chrome.runtime.id || message?.type !== googleProviderMessage) return;
     const { action } = message;
+    if (!googleActionHosts.has(action) && action !== "disconnect-calendar") return;
     // Start Chrome's permission request on the first message hop, while it still carries the click.
     const permission = message.requestHosts === true && interactiveGoogleActions.has(action) && googleConfigured()
       ? requestGoogleHosts(googleActionHosts.get(action)) : null;
     queueProviderAction(async () => {
-      const fallback = action === "sign-in" ? "accountFailed" : action === "sign-out" ? "googleSignOutFailed" : "syncFailed";
       try {
         const permissionError = await permission;
         if (permissionError) throw new GoogleProviderError(permissionError);
-        const value = await workerAction(action, commitAccount);
-        await rememberGoogleIssue(action, null);
+        const value = await workerAction(action);
+        await rememberGoogleIssue(null);
         return { ok: true, value };
       } catch (error) {
-        const code = googleProviderErrorKey(error, fallback);
-        await rememberGoogleIssue(action, code);
+        const code = googleProviderErrorKey(error, "syncFailed");
+        await rememberGoogleIssue(code);
         return { ok: false, code };
       }
     }).then(respond);

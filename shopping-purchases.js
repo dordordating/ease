@@ -4,7 +4,7 @@ import { addDigikalaTabItem, waitForShopTab } from "./shopping-cart.js";
 import { readShoppingProduct, shoppingPermission } from "./shopping-catalog.js";
 import {
   checkSnappShopInvoice, listenForSnappDelivery, listenForSnappPayment, prepareSnappShopCheckout,
-  SnappShopCheckoutError, snappShopCartUrl, snappShopQuoteIssue, snappShopStage
+  SnappShopCheckoutError, snappShopAccountPage, snappShopCartUrl, snappShopProfileUrl, snappShopQuoteIssue, snappShopStage
 } from "./shopping-checkout-snappshop.js";
 import { digipayCreditControl, isDigiPayCreditPage, shoppingCreditPermission } from "./shopping-checkout-digipay.js";
 import { digikalaCheckoutControl } from "./shopping-checkout-page.js";
@@ -19,7 +19,7 @@ import { archiveShoppingOrder } from "./shopping-orders.js";
 import {
   canRetryShoppingPurchase, checkoutAmounts, checkoutCartIssue, checkoutCartsMatch, checkoutCostIssue, checkoutItemsKey,
   isShoppingCreditMode, isShoppingPaymentMode, pendingCreditTotal, purchaseJobApplies, readShoppingPurchases, shoppingPaymentKey,
-  shoppingPurchasePolicy, shoppingPurchaseStatus
+  shoppingPurchasePolicy, shoppingPurchaseStatus, snappShopReviewTarget
 } from "./shopping-purchase-store.js";
 import { digikalaPrice, digikalaProductUrl, isSnappShopPage, shoppingProductLink, shoppingStatus, shoppingWatchKey } from "./shopping-store.js";
 
@@ -71,7 +71,9 @@ export async function stageShoppingPurchase(workspace, action, data, transaction
   const id = data.id ?? workspace.shopping[0]?.id;
   const previous = state.jobs[id];
   const mode = action === "shopping-remove" ? "notify" : data.purchase?.mode;
-  if (previous?.status === "running" || previous?.status === "submitting") return "shoppingPurchaseWorking";
+  if (previous?.status === "running" || previous?.status === "submitting") {
+    return previous.store === "snappshop" ? "shoppingSnappWorking" : "shoppingPurchaseWorking";
+  }
   if (previous?.status === "awaiting" && state.payment?.token === previous.token) return "shoppingPurchasePending";
   const history = previousWatch && previous?.status === "paid" && previous.orderId
     ? { ...state.history, [previous.orderId]: archiveShoppingOrder(previousWatch, previous, Date.now()) } : state.history;
@@ -443,8 +445,9 @@ export function shoppingPurchases(queueWorkspace, currentShopping, openShopping)
         requireCheckout(quote.price * (watch.quantity ?? 1) <= job.limit, "shoppingPurchaseOverLimit");
         requireCheckout(await authorized(), "shoppingConditionsChanged");
         const offer = product.offers.find(item => item.id === quote.variantId);
-        const reuse = oldTab && !oldTab.active && !oldTab.incognito && snappShopStage(oldTab.url) === "cart";
-        const tab = reuse ? oldTab : await chrome.tabs.create({ active: false, url: snappShopCartUrl });
+        const reuse = oldTab && !oldTab.incognito && (snappShopAccountPage(oldTab.url) || snappShopStage(oldTab.url) === "cart");
+        const tab = reuse ? await chrome.tabs.update(oldTab.id, { url: snappShopProfileUrl })
+          : await chrome.tabs.create({ active: false, url: snappShopProfileUrl });
         tabId = tab.id;
         requireCheckout(Number.isInteger(tabId) && !tab.incognito, "shoppingPurchaseConnection");
         await setJob(owner, id, job.token, { tabId, cartFingerprint: null, cartSubtotal: null, offerCheck: null, shippingQuote: null });
@@ -701,7 +704,15 @@ export function shoppingPurchases(queueWorkspace, currentShopping, openShopping)
         const tab = Number.isInteger(job.tabId) ? await chrome.tabs.get(job.tabId).catch(() => null) : null;
         const watch = watches.find(item => item.id === id);
         const product = isSnappShopPage(tab?.url) ? shoppingProductLink(tab.url) : null;
-        if (tab && !tab.incognito && (snappShopStage(tab.url) || (product && product.productId === watch?.productId))) {
+        const target = snappShopReviewTarget(job);
+        if (target === "account") {
+          if (tab && !tab.incognito && snappShopAccountPage(tab.url)) await chrome.tabs.update(tab.id, { active: true });
+          else await chrome.tabs.create({ url: snappShopProfileUrl });
+        } else if (target === "product") {
+          if (!watch) return { error: "shoppingRuleMissing" };
+          if (tab && !tab.incognito && product?.productId === watch.productId) await chrome.tabs.update(tab.id, { active: true });
+          else await chrome.tabs.create({ url: shoppingProductUrl(watch) });
+        } else if (tab && !tab.incognito && (snappShopStage(tab.url) || (product && product.productId === watch?.productId))) {
           await chrome.tabs.update(tab.id, { active: true });
           void serialize(() => reviewSnappTab(tab)).catch(() => {});
         } else await chrome.tabs.create({ url: snappShopCartUrl });

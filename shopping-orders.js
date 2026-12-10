@@ -18,16 +18,21 @@ function protectedWatch(watch, state) {
 
 export function archiveShoppingOrder(watch, job, now) {
   const { id, title, image, quantity } = watch;
+  const store = job.store ?? watch.store;
   return { id, title, image, quantity, variant: watch.optionLabel || watch.variantLabel,
+    ...(store ? { store } : {}),
     orderId: job.orderId, orderAccountId: orderAccount(job), paidAt: paidTime(job, now), invoiceQuote: job.invoiceQuote,
     tracking: job.tracking, trackingAttemptAt: job.trackingAttemptAt };
 }
 
-export function shoppingOrders(watches, state) {
-  const orders = new Map(Object.values(state.history).map(order => [order.orderId, order]));
+function digikalaOrders(watches, state) {
+  const orders = new Map(Object.values(state.history).filter(order => (order.store ?? "digikala") === "digikala")
+    .map(order => [order.orderId, order]));
   for (const watch of watches) {
     const job = state.jobs[watch.id];
-    if (job?.status === "paid" && job.orderId) orders.set(job.orderId, job);
+    if (job?.status === "paid" && job.orderId && (job.store ?? watch.store ?? "digikala") === "digikala") {
+      orders.set(job.orderId, job);
+    }
   }
   return [...orders.values()];
 }
@@ -37,7 +42,7 @@ function orderCheckAt(order) {
 }
 
 export function shoppingOrdersToCheck(watches, state, now, force = false) {
-  return shoppingOrders(watches, state).filter(order => !order.tracking?.finished && (force || orderCheckAt(order) <= now))
+  return digikalaOrders(watches, state).filter(order => !order.tracking?.finished && (force || orderCheckAt(order) <= now))
     .sort((a, b) => orderCheckAt(a) - orderCheckAt(b))
     .slice(0, 8)
     .map(order => ({ id: order.orderId, accountId: orderAccount(order) }));
@@ -54,13 +59,14 @@ export function nextShoppingOrderWork(watches, state, now, track) {
     }
   }
   if (track) {
-    deadlines.push(...shoppingOrders(watches, state).filter(order => !order.tracking?.finished).map(orderCheckAt));
+    deadlines.push(...digikalaOrders(watches, state).filter(order => !order.tracking?.finished).map(orderCheckAt));
   }
   return deadlines.length ? Math.min(...deadlines) : null;
 }
 
 export function maintainShoppingOrders(watches, state, updates, now) {
-  function track(order) {
+  function track(order, store = order.store) {
+    if (store != null && store !== "digikala") return order;
     const sample = updates.get(order.orderId);
     if (!sample || sample.accountId !== orderAccount(order) || sample.checkedAt <= (order.trackingAttemptAt ?? 0)) return order;
     return { ...order, trackingAttemptAt: sample.checkedAt, ...(sample.tracking ? { tracking: sample.tracking } : {}) };
@@ -72,7 +78,7 @@ export function maintainShoppingOrders(watches, state, updates, now) {
     const job = jobs[id];
     if (job?.status === "paid") {
       if (!job.orderId) return true;
-      const tracked = track(job);
+      const tracked = track(job, job.store ?? watch.store);
       const paidAt = paidTime(tracked, now);
       jobs[id] = tracked.paidAt === paidAt ? tracked : { ...tracked, paidAt };
       if (now < paidAt + archiveAfter) return true;

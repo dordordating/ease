@@ -387,15 +387,13 @@ class Database:
             return row["revision"] if row else None
 
     async def reserve_translation(
-        self, user_id: UUID, tier: str, user_daily_limit: int, global_daily_limit: int
+        self, connection, user_id: UUID, tier: str, user_daily_limit: int, global_daily_limit: int
     ) -> None:
         if global_daily_limit <= 0:
             raise QuotaExceeded("global")
 
-        # Every reservation locks the global row first. An exhausted user quota
-        # rolls back the global increment when this connection scope exits.
-        async with self._open_pool().connection() as connection:
-            global_counter = await connection.execute("""
+        # The caller commits the quota and provider attempt in the same transaction.
+        global_counter = await connection.execute("""
                 INSERT INTO ease_translation_global_daily (day_utc, request_count)
                 VALUES ((CURRENT_TIMESTAMP AT TIME ZONE 'UTC')::date, 1)
                 ON CONFLICT (day_utc) DO UPDATE
@@ -403,14 +401,14 @@ class Database:
                     WHERE ease_translation_global_daily.request_count < %s
                 RETURNING day_utc
             """, (global_daily_limit,))
-            global_row = await global_counter.fetchone()
-            if global_row is None:
-                raise QuotaExceeded("global")
-            if user_daily_limit <= 0:
-                raise QuotaExceeded("user")
+        global_row = await global_counter.fetchone()
+        if global_row is None:
+            raise QuotaExceeded("global")
+        if user_daily_limit <= 0:
+            raise QuotaExceeded("user")
 
-            day_utc = global_row["day_utc"]
-            user_counter = await connection.execute("""
+        day_utc = global_row["day_utc"]
+        user_counter = await connection.execute("""
                 INSERT INTO ease_translation_user_daily (user_id, day_utc, request_count)
                 VALUES (%s, %s, 1)
                 ON CONFLICT (user_id, day_utc) DO UPDATE
@@ -418,10 +416,10 @@ class Database:
                     WHERE ease_translation_user_daily.request_count < %s
                 RETURNING request_count
             """, (user_id, day_utc, user_daily_limit))
-            if await user_counter.fetchone() is None:
-                raise QuotaExceeded("user")
+        if await user_counter.fetchone() is None:
+            raise QuotaExceeded("user")
 
-            await connection.execute("""
+        await connection.execute("""
                 INSERT INTO ease_translation_tier_daily (day_utc, tier, request_count)
                 VALUES (%s, %s, 1)
                 ON CONFLICT (day_utc, tier) DO UPDATE

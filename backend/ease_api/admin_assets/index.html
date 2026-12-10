@@ -21,6 +21,7 @@
     <symbol id="i-language" viewBox="0 0 24 24"><path d="M3 6h12m-6-3v3m4 0c-.5 6-4 9-9 12m2-8c1 3 3 5 6 6m2 4 4-9 4 9m-6-3h4"/></symbol>
     <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 2c1.3 6.1 3.9 8.7 10 10-6.1 1.3-8.7 3.9-10 10-1.3-6.1-3.9-8.7-10-10 6.1-1.3 8.7-3.9 10-10Z"/></symbol>
     <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 4v16h16M8 15v-4m4 4V7m4 8v-6m4 6V5"/></symbol>
+    <symbol id="i-cost" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 6.5v11m3-8.5c-.6-.8-1.6-1.1-3-1.1-1.7 0-2.8.8-2.8 2s1 1.8 2.8 2.1 2.8 1 2.8 2.1-1.1 2-2.8 2c-1.3 0-2.4-.4-3-1.2"/></symbol>
     <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
     <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></symbol>
   </svg>
@@ -51,6 +52,7 @@
       </a>
       <nav class="navigation" aria-label="بخش‌های پنل">
         <a href="#overview" data-nav="overview" aria-current="page"><svg class="icon"><use href="#i-overview"/></svg><span>نمای کلی</span></a>
+        <a href="#costs" data-nav="costs"><svg class="icon"><use href="#i-cost"/></svg><span>هزینهٔ API</span></a>
         <a href="#users" data-nav="users"><svg class="icon"><use href="#i-users"/></svg><span>کاربران</span></a>
         <a href="#settings" data-nav="settings"><svg class="icon"><use href="#i-settings"/></svg><span>تنظیمات</span></a>
       </nav>
@@ -145,9 +147,56 @@
         </div>
       </section>
 
+      <section id="costs" class="page" aria-labelledby="costs-title" hidden>
+        <div class="page-header">
+          <div><h1 id="costs-title">هزینهٔ API</h1><p>مصرف دلاری OpenRouter برای ترجمه و دستیار Ease</p></div>
+          <div class="header-actions">
+            <button type="button" class="button secondary" id="open-budget">تنظیم بودجه</button>
+            <button type="button" class="button secondary" id="cost-refresh" aria-label="به‌روزرسانی هزینه‌ها" title="به‌روزرسانی هزینه‌ها"><svg class="icon"><use href="#i-refresh"/></svg></button>
+          </div>
+        </div>
+        <p id="cost-error" class="error panel-error" role="alert" hidden></p>
+        <div id="cost-loading" class="loading" role="status">در حال دریافت هزینه‌ها…</div>
+        <div id="cost-data" hidden>
+          <div class="metrics cost-metrics">
+            <article class="metric"><div class="metric-label">هزینهٔ امروز</div><div class="metric-number"><strong id="cost-today"></strong></div></article>
+            <article class="metric usage-metric"><div class="metric-label">هزینهٔ ماه جاری</div><div class="metric-number"><strong id="cost-month"></strong></div><p id="cost-month-caption" class="metric-hint"></p></article>
+            <article class="metric"><div class="metric-label">بودجهٔ قابل استفاده</div><div class="metric-number"><strong id="cost-remaining"></strong></div><p id="cost-budget-caption" class="metric-hint"></p></article>
+            <article class="metric"><div class="metric-label">پیش‌بینی پایان ماه</div><div class="metric-number"><strong id="cost-forecast"></strong></div><p id="cost-forecast-caption" class="metric-hint"></p></article>
+          </div>
+          <section id="budget-status" class="panel budget-status" aria-labelledby="budget-title" hidden>
+            <div class="budget-copy"><div><h2 id="budget-title">بودجهٔ ماهانه</h2><p id="budget-message" class="muted" aria-live="polite"></p></div><strong id="budget-percent"></strong></div>
+            <progress id="budget-progress" max="100" value="0" aria-label="درصد مصرف بودجهٔ ماهانه"></progress>
+          </section>
+          <section class="panel cost-chart-panel" aria-labelledby="cost-chart-title">
+            <div class="panel-head"><div><h2 id="cost-chart-title">روند هزینه</h2><p id="cost-chart-detail" class="muted" aria-live="polite"></p></div>
+              <div class="segmented" role="group" aria-label="بازهٔ هزینه">
+                <button type="button" data-cost-period="month" aria-pressed="true">ماه جاری</button><button type="button" data-cost-period="7" aria-pressed="false">۷ روز</button><button type="button" data-cost-period="30" aria-pressed="false">۳۰ روز</button>
+              </div>
+            </div>
+            <div class="plot cost-plot"><div id="cost-ticks" class="ticks" aria-hidden="true"></div><div class="chart-main"><div id="cost-bars" class="bars" aria-label="هزینهٔ روزانه"></div><div id="cost-chart-dates" class="chart-dates" aria-hidden="true"></div><p id="cost-chart-empty" class="chart-empty" hidden>هنوز هزینه‌ای در این بازه ثبت نشده است.</p></div></div>
+            <p class="legend"><span><i class="swatch translations"></i>ترجمهٔ آنلاین</span><span><i class="swatch assistant"></i>دستیار Ease</span></p>
+            <p class="muted cost-coverage"><span id="cost-coverage"></span> · <a href="https://openrouter.ai/activity" target="_blank" rel="noopener noreferrer">گزارش دوره‌های قبل در OpenRouter</a></p>
+          </section>
+          <section class="panel cost-model-panel" aria-labelledby="cost-model-title">
+            <div class="panel-head"><div><h2 id="cost-model-title">مدل‌ها و سرویس‌ها</h2><p id="cost-model-caption" class="muted"></p></div></div>
+            <div class="table-wrap" id="cost-model-table" hidden><table class="service-table cost-table">
+              <thead><tr><th scope="col">مدل و سرویس</th><th scope="col">تلاش‌ها</th><th scope="col">پاسخ موفق</th><th scope="col">هزینهٔ ثبت‌شده</th><th scope="col">هزینهٔ ۱٬۰۰۰ پاسخ موفق</th><th scope="col">هزینهٔ مدل جایگزین</th></tr></thead><tbody id="cost-models"></tbody>
+            </table></div>
+            <p id="cost-model-empty" class="empty">هنوز تلاشی در این بازه ثبت نشده است.</p>
+          </section>
+          <details class="panel cost-attempt-panel" id="cost-attempt-panel" hidden>
+            <summary>آخرین تلاش‌ها</summary>
+            <div class="table-wrap"><table class="service-table cost-table">
+              <thead><tr><th scope="col">مدل و سرویس</th><th scope="col">زمان درخواست</th><th scope="col">توکن ورودی</th><th scope="col">توکن خروجی</th><th scope="col">هزینه</th><th scope="col">وضعیت درخواست</th></tr></thead><tbody id="cost-attempts"></tbody>
+            </table></div>
+          </details>
+        </div>
+      </section>
+
       <section id="users" class="page" aria-labelledby="users-title" hidden>
         <div class="page-header">
-          <div><h1 id="users-title">کاربران</h1><p>حساب‌ها، نسخهٔ افزونه و مصرف سهمیه</p></div>
+          <div><h1 id="users-title">کاربران</h1><p>حساب‌ها، نسخهٔ افزونه و مصرف سهمیه و بودجه</p></div>
         </div>
         <section class="panel directory" aria-labelledby="directory-title">
           <div class="panel-head user-toolbar">
@@ -155,13 +204,14 @@
             <form id="user-filters" class="user-filters">
               <label class="search-box"><svg class="icon"><use href="#i-search"/></svg><input id="user-search" type="search" dir="auto" maxlength="100" placeholder="نام، ایمیل یا نسخه" aria-label="جست‌وجو در کاربران" autocomplete="off"></label>
               <select id="user-language" aria-label="فیلتر زبان"><option value="">همهٔ زبان‌ها</option></select>
+              <select id="user-sort" aria-label="ترتیب کاربران"><option value="active">آخرین فعالیت</option><option value="cost">بیشترین هزینهٔ ماه</option></select>
             </form>
           </div>
           <p id="users-error" class="error panel-error" role="alert" hidden></p>
           <div id="users-loading" class="loading" role="status">در حال دریافت کاربران…</div>
           <div class="table-wrap" id="user-table" hidden>
             <table class="directory-table">
-              <thead><tr><th scope="col">حساب</th><th scope="col">زبان و نسخه</th><th scope="col">مصرف امروز</th><th scope="col">آخرین فعالیت</th><th scope="col"><span class="visually-hidden">جزئیات</span></th></tr></thead>
+              <thead><tr><th scope="col">حساب</th><th scope="col">زبان و نسخه</th><th scope="col">مصرف امروز</th><th scope="col">هزینهٔ ماه</th><th scope="col">آخرین فعالیت</th><th scope="col"><span class="visually-hidden">جزئیات</span></th></tr></thead>
               <tbody id="users-body"></tbody>
             </table>
           </div>

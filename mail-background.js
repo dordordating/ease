@@ -3,6 +3,7 @@ import {
   mailCapabilities, mailConfig, mailDomains, mailPermission, mailboxMessages, mailboxProfile, mailProviders, MailError,
   readMailMessage, refreshMailToken, senderAddress, senderDomain, trashMailMessage
 } from "./mail-api.js";
+import { clearMailReaderTab } from "./mail-reader-tab.js";
 import { readWorkspace } from "./workspace-data.js";
 import { translate } from "./locales.js";
 
@@ -286,7 +287,7 @@ async function loadMore(id, folder) {
   return snapshot();
 }
 
-async function accountAction(id, action, data, folder, taskId) {
+async function accountAction(id, action, data, folder, taskId, uidValidity) {
   const record = await find(id);
   if (!record) throw new MailError("mailReconnect");
   if (action === "send" && !mailCapabilities(record).send) {
@@ -310,12 +311,15 @@ async function accountAction(id, action, data, folder, taskId) {
     if (source?.kind !== "mail" || source.accountId !== id || source.messageId !== messageId || source.folder !== folder) {
       throw new MailError("mailReadFailed");
     }
-    if (account.provider === "imap" && (message?.uidValidity || "") !== source.uidValidity) message = undefined;
+    if (account.provider === "imap" && (message?.uidValidity ?? "") !== (source.uidValidity ?? "")) message = undefined;
     if (!message && (account.provider !== "imap" || source.uidValidity)) {
       message = { id: messageId, senderAddress: source.senderAddress, uidValidity: source.uidValidity || undefined };
     }
   }
-  if (!message || (folder === "inbox" && blockedMailSender(message, account.blockedSenders))) throw new MailError("mailReadFailed");
+  if (!message || (folder === "inbox" && blockedMailSender(message, account.blockedSenders))
+    || (account.provider === "imap" && uidValidity !== undefined && (message.uidValidity ?? "") !== uidValidity)) {
+    throw new MailError("mailReadFailed");
+  }
   if (action === "attachment") return downloadMailAttachment(account, message, data.attachment, account.accessToken, folder);
   if (action === "trash") {
     await trashMailMessage(account, message, account.accessToken, folder);
@@ -376,6 +380,7 @@ export function registerMailHandlers() {
   const initialize = () => maintainAlarm().catch(() => {});
   chrome.runtime.onInstalled?.addListener(initialize);
   chrome.runtime.onStartup?.addListener(initialize);
+  chrome.tabs.onRemoved?.addListener(tabId => clearMailReaderTab(tabId).catch(() => {}));
   registerAlertClicks();
   chrome.alarms?.onAlarm?.addListener((alarm) => {
     if (alarm.name === alarmName) {
@@ -421,7 +426,8 @@ export function registerMailHandlers() {
     } else if (["block-sender", "unblock-sender"].includes(message.action) && typeof message.id === "string" && message.id.length <= 540) {
       result = queue(() => updateBlockedSenders(message.id, message));
     } else if (["message", "send", "attachment", "trash"].includes(message.action) && typeof message.id === "string" && message.id.length <= 540) {
-      result = queue(() => accountAction(message.id, message.action, message.data, message.folder === "sent" ? "sent" : "inbox", message.taskId));
+      result = queue(() => accountAction(message.id, message.action, message.data, message.folder === "sent" ? "sent" : "inbox",
+        message.taskId, message.uidValidity));
     } else if (message.action === "disconnect" && typeof message.id === "string" && message.id.length <= 540) {
       result = queue(async () => {
         await remove(message.id);

@@ -59,7 +59,9 @@ export function shoppingWatchStatus(watch, observation, job, now) {
 export function shoppingPurchaseStatus(watch, job, policy) {
   if (!job) return null;
   if ((job.status === "armed" || job.status === "review") && !purchaseJobApplies(watch, job, policy)) return "shoppingPurchaseRearm";
-  if (job.status === "submitting" || job.status === "running") return "shoppingPurchaseWorking";
+  if (job.status === "submitting" || job.status === "running") {
+    return job.store === "snappshop" ? "shoppingSnappWorking" : "shoppingPurchaseWorking";
+  }
   if (job.status === "paid") return "shoppingPurchasePaid";
   if (job.status === "awaiting") return "shoppingPurchaseCreditAwaiting";
   if (job.status === "unknown") return "shoppingPurchaseUnknown";
@@ -69,6 +71,14 @@ export function shoppingPurchaseStatus(watch, job, policy) {
   if (job.status === "prepared") return isShoppingCreditMode(job.mode) ? "shoppingPurchaseCreditPrepared" : "shoppingPurchasePrepared";
   if (job.status === "review") return job.reason ?? "shoppingPurchaseReview";
   return job.status === "armed" ? "shoppingPurchaseArmed" : null;
+}
+
+export function snappShopReviewTarget(job) {
+  if (job?.store !== "snappshop" || job.status !== "review") return null;
+  if (["shoppingSnappSignIn", "shoppingSnappSessionUnknown"].includes(job.reason)) return "account";
+  if (["shoppingSnappAddUnconfirmed", "shoppingSnappCartEmpty"].includes(job.reason)
+    || (job.reason === "shoppingPurchaseCartChanged" && !job.cartFingerprint)) return "product";
+  return null;
 }
 
 export function checkoutCartIssue(cart, watch, offer, policy, { requireTarget = true, allowFewer = false } = {}) {

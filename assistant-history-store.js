@@ -14,7 +14,7 @@ const categories = [...sourceKinds, ...actionKinds, "general", "market", "weathe
 const lookupKinds = ["market", "weather", "workflow"];
 const feedbackValues = ["helpful", "unhelpful"];
 const errorCodes = [
-  "assistantBusy", "assistantLimit", "assistantUnavailable", "assistantInterrupted", "assistantInputError", "assistantSignIn"
+  "assistantBusy", "assistantLimit", "assistantUnavailable", "assistantInterrupted", "assistantInputError", "assistantSignIn", "aiBudgetReached"
 ];
 const stores = [records, texts, preferences];
 const listeners = new Set();
@@ -106,8 +106,8 @@ function broadcasting() {
   return channel;
 }
 
-function announce(accountId, change, id) {
-  const event = { accountId, change, id };
+function announce(accountId, change, id, details) {
+  const event = { accountId, change, id, ...details };
   for (const listener of listeners) listener(event);
   broadcasting().postMessage(event);
 }
@@ -116,6 +116,11 @@ export function watchAssistantHistory(listener) {
   listeners.add(listener);
   broadcasting();
   return () => listeners.delete(listener);
+}
+
+export function isLaterAssistantTurn(turn, previous) {
+  return !previous || turn.createdAt > previous.createdAt
+    || (turn.createdAt === previous.createdAt && turn.id > previous.id);
 }
 
 function executionMetadata(execution) {
@@ -171,18 +176,33 @@ export function readAssistantHistory(accountId, page = 1, { latest = false } = {
   return transaction(stores, "readonly", async tx => {
     const index = tx.objectStore(records).index(chronological);
     const range = accountRange(accountId);
-    const enabled = (await resultOf(tx.objectStore(preferences).get(accountId)))?.enabled !== false;
+    const settings = await resultOf(tx.objectStore(preferences).get(accountId));
+    const enabled = settings?.enabled !== false;
     const total = await resultOf(index.count(range));
     const pageCount = Math.max(1, Math.ceil(total / pageSize));
     const current = Math.max(1, Math.min(pageCount, page));
     const entries = [];
     await readInOrder(index, range, (current - 1) * pageSize, async record => {
+      if (latest && !isLaterAssistantTurn(record, settings?.homeDismissedThrough)) return false;
       const text = await resultOf(tx.objectStore(texts).get([accountId, record.id]));
       if (text) entries.push({ ...record, prompt: text.prompt, answer: text.answer, ...(latest && { drafts: text.drafts }) });
       return entries.length < (latest ? 1 : pageSize);
     });
     return { enabled, total, page: current, pageCount, entries };
   });
+}
+
+export async function dismissAssistantHomeTurn(accountId, { id, createdAt }) {
+  const turn = { id, createdAt };
+  // Keep the dismissal ordered with requests still being saved.
+  const dismissed = await transaction([records, preferences], "readwrite", async tx => {
+    const store = tx.objectStore(preferences);
+    const settings = await resultOf(store.get(accountId));
+    if (!isLaterAssistantTurn(turn, settings?.homeDismissedThrough)) return settings.homeDismissedThrough;
+    store.put({ ...settings, accountId, homeDismissedThrough: turn });
+    return turn;
+  });
+  announce(accountId, "dismiss-home", dismissed.id, { createdAt: dismissed.createdAt });
 }
 
 export function readAssistantHistoryEntry(accountId, id) {

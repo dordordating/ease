@@ -1,12 +1,20 @@
-import { googleAccountStorageKey, getGoogleAccount } from "./providers.js";
 import { defaultWorkspace, storageKey } from "./workspace-data.js";
 import { vaultSessionStorageKey } from "./vault-session.js";
 
 export const legacyWorkspaceSyncStorageKey = "easeWorkspaceSync";
 export const workspaceOwnerKey = "easeWorkspaceOwner";
+// Keep the stored key for profiles and workspaces created before email sign-in.
+export const accountStorageKey = "easeGoogleAccount";
+export const emailReauthKey = "easeEmailReauth";
+export const emailChallengeKey = "easeEmailChallenge";
 const guestImportKey = "easeGuestWorkspaceImported";
 
 const workspaceCache = (mode, operation) => workspaceStore("ease-workspace-accounts", "workspaces", mode, operation);
+export const emailSessionStore = (mode, operation) => workspaceStore("ease-email-sessions", "sessions", mode, operation);
+
+export async function getWorkspaceAccount() {
+  return (await chrome.storage.local.get(accountStorageKey))[accountStorageKey] ?? null;
+}
 
 export function workspaceStore(databaseName, storeName, mode, operation) {
   return new Promise((resolve, reject) => {
@@ -29,25 +37,30 @@ export function workspaceStore(databaseName, storeName, mode, operation) {
 }
 
 export async function activateWorkspaceAccount(profile) {
-  const stored = await chrome.storage.local.get([workspaceOwnerKey, googleAccountStorageKey, legacyWorkspaceSyncStorageKey, guestImportKey]);
-  const current = stored[googleAccountStorageKey]?.id ?? null;
+  const stored = await chrome.storage.local.get([workspaceOwnerKey, accountStorageKey, legacyWorkspaceSyncStorageKey, guestImportKey]);
+  const currentProfile = stored[accountStorageKey];
+  const current = currentProfile?.id ?? null;
   const owner = stored[workspaceOwnerKey] !== undefined
     ? stored[workspaceOwnerKey] : stored[legacyWorkspaceSyncStorageKey]?.accountId ?? current;
   const next = profile === undefined ? current : profile?.id ?? null;
   if (owner === next && stored[workspaceOwnerKey] === next && profile === undefined) return;
 
   const patch = { [workspaceOwnerKey]: next };
-  if (profile !== undefined) patch[googleAccountStorageKey] = profile;
+  if (profile !== undefined) patch[accountStorageKey] = profile;
   if (owner !== next) {
     const previous = (await chrome.storage.local.get(storageKey))[storageKey];
     if (previous) await workspaceCache("readwrite", store => store.put(previous, owner ?? "guest"));
     const saved = await workspaceCache("readonly", store => store.get(next ?? "guest"));
     const importGuest = !saved && next && !owner && previous && !stored[guestImportKey];
+    // A previous Google sign-in may have saved a workspace before reaching the API.
+    const importLegacy = !saved && previous && current && owner === current && currentProfile.auth !== "email"
+      && profile?.auth === "email" && typeof currentProfile.email === "string"
+      && currentProfile.email.trim().toLowerCase() === profile.email;
     if (importGuest) patch[guestImportKey] = next;
-    patch[storageKey] = saved ?? (importGuest ? previous : defaultWorkspace);
+    patch[storageKey] = saved ?? (importGuest || importLegacy ? previous : defaultWorkspace);
     await chrome.storage.session.remove(vaultSessionStorageKey);
   }
-  if (profile === undefined && ((await getGoogleAccount())?.id ?? null) !== current) return activateWorkspaceAccount();
+  if (profile === undefined && ((await getWorkspaceAccount())?.id ?? null) !== current) return activateWorkspaceAccount();
   await chrome.storage.local.set(patch);
 }
 

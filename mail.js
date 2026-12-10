@@ -1,6 +1,7 @@
 import { blockedMailSender, encodeMailBytes, htmlText, imapPresets, mailAddress, mailDownloadLimit, mailFileName, mailMessageLink,
   mailPermission, mailProviders, mailUploadLimit, senderAddress } from "./mail-api.js";
 import { htmlMailFrame } from "./mail-html.js";
+import { openMailReaderTab } from "./mail-reader-tab.js";
 
 export function inboxMessages(accounts, folder = "inbox") {
   return accounts.flatMap(({ id, provider, email, messages, sentMessages }) => (folder === "sent" ? sentMessages ?? [] : messages).map(message => ({
@@ -16,7 +17,7 @@ function element(tag, className, text) {
 }
 
 export function renderMail(container, { dateLocale, t, icon, settingsButton, composeButton, accounts, send, followUp, followUpTask, askAssistant,
-  requestInWorker, openMenu, confirmDelete, replyDraft }) {
+  requestInWorker, openMenu, confirmDelete, replyDraft, wideView = false, draftKey = "easeMailComposeDraft" }) {
   const dates = new Intl.DateTimeFormat(dateLocale, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
   const numbers = new Intl.NumberFormat(dateLocale);
   let accountId = "";
@@ -36,7 +37,6 @@ export function renderMail(container, { dateLocale, t, icon, settingsButton, com
   let composing = false;
   let alertAccountId;
   let blockedAccountId;
-  const draftKey = "easeMailComposeDraft";
   let files = [];
   let fileWork = false;
   let reply;
@@ -293,7 +293,9 @@ export function renderMail(container, { dateLocale, t, icon, settingsButton, com
     error = undefined;
     render();
     try {
-      const answer = await send("message", { id: message.accountId, data: message.id, folder, taskId: message.taskId });
+      const answer = await send("message", {
+        id: message.accountId, data: message.id, folder, taskId: message.taskId, uidValidity: message.uidValidity ?? ""
+      });
       if (answer?.ok) choice.result = answer.value;
       else choice.error = answer?.error ?? "mailReadFailed";
     } catch { choice.error = "mailReadFailed"; }
@@ -311,11 +313,24 @@ export function renderMail(container, { dateLocale, t, icon, settingsButton, com
       if (returnTo) returnTo();
       else render();
     }));
-    const replyButton = control("mailReply", "reply", () => respondTo(message, result, false), true);
-    const forwardButton = control("mailForward", "forward", () => respondTo(message, result, true), true);
+    const replyButton = control("mailReply", "reply", () => respondTo(message, result, false), !wideView);
+    const forwardButton = control("mailForward", "forward", () => respondTo(message, result, true), !wideView);
     replyButton.disabled = !result || busy;
     forwardButton.disabled = !result || busy;
-    actions.append(replyButton, forwardButton);
+    actions.append(replyButton);
+    if (!wideView) {
+      const wide = control("mailWideView", "open-window", async () => {
+        wide.disabled = true;
+        try {
+          await openMailReaderTab(message);
+        } catch {
+          if (!disposed) { error = "mailWideOpenFailed"; render(); }
+        } finally { wide.disabled = busy || !result; }
+      });
+      wide.disabled = busy || !result;
+      actions.append(wide);
+    }
+    actions.append(forwardButton);
     if (askAssistant && result?.body) {
       const ask = control("assistantAsk", "sparkles", () => askAssistant(message, result), true);
       ask.disabled = busy;
@@ -341,7 +356,8 @@ export function renderMail(container, { dateLocale, t, icon, settingsButton, com
       reader.append(upgrade);
     }
     if (result) {
-      const body = result.format === "html" && result.body ? htmlMailFrame(result.body, t("mailMessagePreview"))
+      const body = result.format === "html" && result.body
+        ? htmlMailFrame(result.body, t("mailMessagePreview"), { readable: !wideView, tableLabel: t("mailTable") })
         : element("div", "mail-message-body", result.body || t("mailEmptyBody"));
       if (body.tagName !== "IFRAME") body.dir = "auto";
       reader.append(body);
@@ -406,7 +422,9 @@ export function renderMail(container, { dateLocale, t, icon, settingsButton, com
       if (!await act("upgrade", { id: account.id, provider: account.provider, send: account.capabilities.send, mark: true })) return;
     }
     confirmDelete(message.subject || t("mailNoSubject"), async () => {
-      const success = await act("trash", { id: message.accountId, data: message.id, folder: message.folder, taskId: message.taskId });
+      const success = await act("trash", {
+        id: message.accountId, data: message.id, folder: message.folder, taskId: message.taskId, uidValidity: message.uidValidity ?? ""
+      });
       if (success) {
         if (opened?.message === message) opened = undefined;
         error = "mailDeleted";
@@ -426,7 +444,7 @@ export function renderMail(container, { dateLocale, t, icon, settingsButton, com
 
   async function fetchAttachment(message, item) {
     const answer = await send("attachment", { id: message.accountId, folder: message.folder, taskId: message.taskId,
-      data: { id: message.id, attachment: item.id } });
+      uidValidity: message.uidValidity ?? "", data: { id: message.id, attachment: item.id } });
     if (!answer?.ok) throw Object.assign(new Error("Attachment request failed"), { code: answer?.error ?? "mailAttachmentFailed" });
     return answer.value;
   }
@@ -456,10 +474,13 @@ export function renderMail(container, { dateLocale, t, icon, settingsButton, com
     const quoted = body.trim().slice(0, 3200).split(/\r?\n/u).map(line => `> ${line}`).join("\n").slice(0, 3700);
     const prefix = forward ? "Fwd" : "Re";
     const subject = (new RegExp(`^${prefix}:`, "iu").test(title) ? title : `${prefix}: ${title}`).slice(0, 180);
+    const reading = opened;
+    const returnToMessage = wideView ? () => { opened = reading; render(); } : undefined;
     openComposer({ id: message.accountId, to: forward ? "" : result.replyAddress || mailAddress(message.sender), subject,
       body: `\n\n${quoted}`, reply: forward ? undefined : { messageId: result.messageId, references: result.references,
         threadId: result.threadId, accountId: message.accountId },
-      forwarded: forward ? { message, attachments: result.attachments ?? [] } : undefined });
+      forwarded: forward ? { message, attachments: result.attachments ?? [] } : undefined,
+      returnTo: returnToMessage, onSent: returnToMessage });
   }
 
   function openAssistantReply({ message, metadata, body, returnTo, onSent }) {
@@ -857,15 +878,17 @@ export function renderMail(container, { dateLocale, t, icon, settingsButton, com
   settingsButton.addEventListener("click", toggleSettings);
   render();
   if (replyDraft) openAssistantReply(replyDraft);
-  else if (!accounts.length) verifyProviders();
-  else act("refresh");
+  else if (!wideView) {
+    if (!accounts.length) verifyProviders();
+    else act("refresh");
+  }
 
   return {
     update(next) {
       const loaded = !accounts.length && next.length;
       accounts = next;
       closeBlockedMessage();
-      if (loaded && !busy) act("refresh");
+      if (loaded && !busy && !wideView) act("refresh");
       else render();
     },
     showMessage: openMessage,

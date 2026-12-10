@@ -1,14 +1,15 @@
 (() => {
   const installed = Symbol.for("ease.translator.inline.installed");
+  const viewVersion = 3;
   if (!(document instanceof HTMLDocument)) return;
   const previous = globalThis[installed];
-  if (previous?.runtime === chrome.runtime) return;
+  if (previous?.runtime === chrome.runtime && previous.viewVersion === viewVersion) return;
   previous?.dispose?.();
   const listeners = new AbortController();
   const options = { signal: listeners.signal };
   const capture = { ...options, capture: true };
   globalThis[installed] = {
-    runtime: chrome.runtime,
+    runtime: chrome.runtime, viewVersion,
     dispose() {
       listeners.abort();
       closePopover();
@@ -18,6 +19,7 @@
   const editableSelector = "input, textarea, select, [role='textbox'], [role='searchbox'], [contenteditable]:not([contenteditable='false' i])";
   const onlineMessage = "ease-translator-inline-online";
   const historyMessage = "ease-translator-inline-history";
+  const preferencesMessage = "ease-translator-inline-preferences";
   const engineLabels = {
     chrome: "translatorChrome", economy: "translatorEconomy", standard: "translatorStandard", premium: "translatorPremium"
   };
@@ -30,7 +32,7 @@
       margin: 0 !important;
       left: var(--ease-inline-left, 0px) !important;
       top: var(--ease-inline-top, 0px) !important;
-      width: var(--ease-inline-width, 340px) !important;
+      width: var(--ease-inline-width, 360px) !important;
       visibility: var(--ease-inline-visibility, hidden) !important;
       color-scheme: light dark !important;
       font: 14px/1.45 system-ui, sans-serif !important;
@@ -43,6 +45,8 @@
       --surface: #fff;
       --well: #f8f6fc;
       --button: #f1eafa;
+      --primary: #6538b0;
+      --primary-text: #fff;
       box-sizing: border-box;
       display: flex;
       flex-direction: column;
@@ -63,11 +67,12 @@
         --surface: #211a28;
         --well: #2b2334;
         --button: #3c2951;
+        --primary: #d7bcff;
+        --primary-text: #29163e;
       }
     }
-    header { display: flex; align-items: start; justify-content: space-between; gap: 12px; }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
     strong { display: block; font-size: 13px; font-weight: 700; line-height: 1.3; }
-    small { display: block; margin-block-start: 2px; color: var(--muted); font-size: 11px; }
     button {
       font: inherit;
       color: var(--accent);
@@ -76,9 +81,40 @@
       border-radius: 8px;
       cursor: pointer;
     }
-    button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    button:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     .close { padding: 0; flex: 0 0 26px; font-size: 19px; min-height: 26px; line-height: 1; }
-    .run { align-self: start; margin-block-start: 9px; padding: 5px 10px; font-size: 13px; font-weight: 650; }
+    .choices {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+      align-items: end;
+      gap: 8px;
+      margin-block-start: 9px;
+    }
+    .field { display: grid; min-width: 0; align-content: start; gap: 4px; color: var(--muted); font-size: 11px; }
+    .field span { overflow-wrap: anywhere; }
+    select {
+      box-sizing: border-box;
+      width: 100%;
+      min-height: 34px;
+      min-width: 0;
+      padding: 4px 6px;
+      border: 1px solid var(--edge);
+      border-radius: 8px;
+      background: var(--well);
+      color: var(--accent);
+      font: 12px/1.3 system-ui, sans-serif;
+      cursor: pointer;
+    }
+    select:disabled, .run:disabled { opacity: .68; cursor: default; }
+    .run {
+      min-height: 34px;
+      padding: 5px 11px;
+      background: var(--primary);
+      color: var(--primary-text);
+      font-size: 13px;
+      font-weight: 650;
+      white-space: nowrap;
+    }
     .status { margin: 8px 0 0; color: var(--muted); overflow-wrap: anywhere; }
     .result {
       margin: 8px 0 0;
@@ -149,9 +185,9 @@
     positionFrame = undefined;
   }
 
-  async function readSettings() {
+  async function readSettings(choices) {
     try {
-      const reply = await chrome.runtime.sendMessage({ type: "ease-translator-inline-settings" });
+      const reply = await chrome.runtime.sendMessage({ type: "ease-translator-inline-settings", ...(choices && { choices }) });
       return reply?.settings;
     } catch {
       return null;
@@ -175,12 +211,12 @@
     })).catch(() => {});
   }
 
-  async function translateOnline(text, signal) {
+  async function translateOnline(text, choices, signal) {
     signal.throwIfAborted();
     const requestId = crypto.randomUUID();
     let abort;
     try {
-      const pending = chrome.runtime.sendMessage({ type: onlineMessage, requestId, text });
+      const pending = chrome.runtime.sendMessage({ type: onlineMessage, requestId, text, choices });
       const reply = await Promise.race([
         pending,
         new Promise((_, reject) => {
@@ -214,7 +250,7 @@
     const viewHeight = viewport?.height ?? document.documentElement.clientHeight;
     const margin = 8;
     const gap = 7;
-    const width = Math.max(1, Math.min(340, viewWidth - margin * 2));
+    const width = Math.max(1, Math.min(360, viewWidth - margin * 2));
     const maxHeight = Math.max(1, Math.min(270, viewHeight - margin * 2));
     const { style } = job.host;
     style.setProperty("--ease-inline-width", `${width}px`, "important");
@@ -252,11 +288,39 @@
     return typeof value === "string" && value ? value : fallback;
   }
 
-  function updateTarget(job, { target, targetLabel }) {
-    const label = targetLabel || localized(job, "translatorOutput", "Translation");
-    job.title.textContent = label;
-    job.card.setAttribute("aria-label", label);
-    job.result.lang = target ?? "";
+  function showIdle(job) {
+    job.status.hidden = true;
+    job.result.hidden = true;
+  }
+
+  function choiceField(name, title, values, selected) {
+    const label = document.createElement("label");
+    label.className = "field";
+    const caption = document.createElement("span");
+    caption.textContent = title;
+    const select = document.createElement("select");
+    select.name = name;
+    for (const [value, text] of values) select.add(new Option(text, value));
+    select.value = selected;
+    label.append(caption, select);
+    return { label, select };
+  }
+
+  function rememberChoice(job, { currentTarget, isTrusted }) {
+    if (!isTrusted || current !== job || job.run.disabled) return;
+    showIdle(job);
+    schedulePosition();
+    const choices = { [currentTarget.name]: currentTarget.value };
+    job.preferenceWrite = Promise.resolve(job.preferenceWrite).then(async () => {
+      const reply = await chrome.runtime.sendMessage({ type: preferencesMessage, choices });
+      if (!reply?.ok) throw new Error("Inline preferences were not saved");
+    }).catch(() => {
+      if (current === job && !job.run.disabled) {
+        job.status.textContent = localized(job, "translatorInlineFailed", "Couldn’t save the translation preference.");
+        job.status.hidden = false;
+        schedulePosition();
+      }
+    });
   }
 
   function stylePopover(shadow) {
@@ -275,35 +339,41 @@
   }
 
   function createPopover(job) {
-    const label = localized(job, "translatorOutput", "Translation");
+    const label = localized(job, "translatorMenu", "Translate with Ease").replace("Ease", "EASE");
     const host = document.createElement("div");
     const shadow = host.attachShadow({ mode: "closed" });
     stylePopover(shadow);
     const card = document.createElement("section");
     card.className = "card";
     card.setAttribute("role", "region");
+    card.setAttribute("aria-label", label);
     card.lang = job.settings.locale ?? "";
     card.dir = job.settings.dir === "rtl" ? "rtl" : "ltr";
 
     const header = document.createElement("header");
-    const heading = document.createElement("div");
     const title = document.createElement("strong");
-    const subtitle = document.createElement("small");
-    subtitle.textContent = localized(job, engineLabels[job.settings.engine] ?? "translatorChrome", "On-device");
-    heading.append(title, subtitle);
+    title.textContent = label;
     const close = document.createElement("button");
     close.type = "button";
     close.className = "close";
     close.textContent = "×";
     close.setAttribute("aria-label", localized(job, "close", "Close"));
     close.addEventListener("click", closePopover);
-    header.append(heading, close);
+    header.append(title, close);
+
+    const choices = document.createElement("div");
+    choices.className = "choices";
+    const engines = job.settings.engines.map(value => [value, localized(job, engineLabels[value], value)]);
+    const model = choiceField("engine", localized(job, "translatorEngine", "Translation engine"), engines, job.settings.engine);
+    const target = choiceField("target", localized(job, "translatorTarget", "Target language"), job.settings.targets, job.settings.target);
+    model.select.disabled = engines.length <= 1;
+    for (const control of [model, target]) control.select.addEventListener("change", event => rememberChoice(job, event));
 
     const status = document.createElement("p");
     status.className = "status";
     status.setAttribute("role", "status");
     const progress = document.createElement("progress");
-    progress.setAttribute("aria-label", label);
+    progress.setAttribute("aria-label", localized(job, "translatorOutput", "Translation"));
     progress.max = 1;
     progress.hidden = true;
     const result = document.createElement("p");
@@ -314,39 +384,25 @@
     run.type = "button";
     run.className = "run";
     run.textContent = localized(job, "translatorRun", "Translate");
-    run.hidden = true;
-    run.addEventListener("click", async (event) => {
-      if (!event.isTrusted) return;
-      run.disabled = true;
-      const settings = await readSettings();
-      if (current !== job) return;
-      if (!settings) {
-        closePopover();
-        return;
-      }
-      if (settings.source !== job.settings.source) job.detectedSource = undefined;
-      job.settings = settings;
-      updateTarget(job, settings);
-      subtitle.textContent = localized(job, engineLabels[settings.engine] ?? "translatorChrome", "On-device");
-      await translate(job);
-      run.disabled = false;
-    });
-    card.append(header, status, progress, result, run);
+    run.addEventListener("click", (event) => { if (event.isTrusted) void translate(job); });
+    choices.append(model.label, target.label, run);
+    card.append(header, choices, status, progress, result);
     shadow.append(card);
     document.documentElement.append(host);
-    Object.assign(job, { host, card, title, status, progress, result, run });
-    updateTarget(job, job.settings);
+    Object.assign(job, { host, card, status, progress, result, run, model: model.select, target: target.select });
+    showIdle(job);
     schedulePosition();
   }
 
   async function translate(job) {
+    if (current !== job || job.run.disabled) return;
     const controller = new AbortController();
-    job.controller?.abort();
     job.controller = controller;
-    job.run.hidden = true;
-    job.result.hidden = true;
-    job.status.hidden = false;
+    const choices = { engine: job.model.value, target: job.target.value };
+    showIdle(job);
+    job.model.disabled = job.target.disabled = job.run.disabled = true;
     job.status.textContent = localized(job, "translatorWorking", "Translating…");
+    job.status.hidden = false;
     job.progress.hidden = true;
     schedulePosition();
 
@@ -354,15 +410,26 @@
       if (current !== job || controller.signal.aborted) return;
       const percent = new Intl.NumberFormat(job.settings.locale, { style: "percent", maximumFractionDigits: 0 }).format(fraction);
       job.status.textContent = localized(job, "translatorDownloading", "Preparing language model… {progress}").replace("{progress}", percent);
+      job.status.hidden = false;
       job.progress.value = fraction;
       job.progress.hidden = false;
       schedulePosition();
     };
     try {
+      await job.preferenceWrite;
+      controller.signal.throwIfAborted();
+      const settings = await readSettings(choices);
+      if (current !== job || controller.signal.aborted) return;
+      if (!settings) {
+        closePopover();
+        return;
+      }
+      if (settings.source !== job.settings.source) job.detectedSource = undefined;
+      job.settings = settings;
       let translated;
-      const online = job.settings.engine && job.settings.engine !== "chrome";
+      const online = settings.engine !== "chrome";
       if (online) {
-        translated = await translateOnline(job.sample.text, controller.signal);
+        translated = await translateOnline(job.sample.text, choices, controller.signal);
       } else {
         const { chromeTranslate } = await loadEngine();
         controller.signal.throwIfAborted();
@@ -376,7 +443,7 @@
         });
       }
       if (current !== job || controller.signal.aborted) return;
-      if (online && translated.target) updateTarget(job, translated);
+      job.result.lang = settings.target;
       job.status.hidden = true;
       job.result.textContent = translated.text;
       job.result.hidden = false;
@@ -385,9 +452,11 @@
       if (current !== job || controller.signal.aborted || error?.name === "AbortError") return;
       const code = error?.code ?? "translatorFailed";
       job.status.textContent = localized(job, code, localized(job, "translatorFailed", "Couldn’t translate this text."));
-      job.run.hidden = code !== "translatorNeedsDownload";
+      job.status.hidden = false;
     } finally {
       if (current === job && !controller.signal.aborted) {
+        job.run.disabled = job.target.disabled = false;
+        job.model.disabled = job.settings.engines.length <= 1;
         job.progress.hidden = true;
         schedulePosition();
       }
@@ -430,7 +499,6 @@
     }
     job.settings = settings;
     createPopover(job);
-    await translate(job);
   }, capture);
 
   window.addEventListener("pointercancel", () => { pointerStart = null; }, capture);

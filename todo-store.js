@@ -2,10 +2,12 @@ import { calendarReminderOffsets, calendarReminderSchedule } from "./calendar-ti
 import { spaceIdValid } from "./spaces-store.js";
 
 export const defaultTodo = { items: [], dailyTime: "" };
+export const defaultTaskLayout = "stacked";
 export const taskLimits = { title: 160, notes: 2000, checklistItems: 24, checklistText: 240 };
 export const taskSections = ["today", "inbox", "upcoming"];
 export const collapsedTaskKey = section => `easeTodoCollapsed:${section}`;
 export const taskRetentionOptions = [0.5, 1, 3, 7];
+const taskLayouts = ["stacked", "tabs"];
 const savedRetentionValid = days => taskRetentionOptions.includes(days) || days === 30 || days === 90;
 const dayMilliseconds = 86_400_000;
 
@@ -127,7 +129,7 @@ export function restoreTodo(value) {
   if (value === undefined) return defaultTodo;
   if (!Array.isArray(value?.items) || (value.dailyTime !== "" && !isTime(value.dailyTime))) return null;
   const labels = readLabels(value.labels);
-  if (!labels || (value.layout !== undefined && !["tabs", "stacked"].includes(value.layout))) return null;
+  if (!labels || (value.layout !== undefined && !taskLayouts.includes(value.layout))) return null;
   if (value.retentionDays !== undefined && !savedRetentionValid(value.retentionDays)) return null;
   const allowed = new Set(labels.map(label => label.id));
   const ids = new Set();
@@ -149,7 +151,7 @@ export function restoreTodo(value) {
       ...(labelIds.length ? { labelIds } : {}) });
   }
   return { dailyTime: value.dailyTime, items,
-    ...(labels.length ? { labels } : {}), ...(value.layout === "stacked" ? { layout: "stacked" } : {}),
+    ...(labels.length ? { labels } : {}), ...(value.layout && { layout: value.layout }),
     ...(value.retentionDays ? { retentionDays: value.retentionDays } : {}) };
 }
 
@@ -214,8 +216,7 @@ export function taskAction(workspace, action, data) {
       if (data.dailyTime !== "" && !isTime(data.dailyTime)) return "todoInvalidSchedule";
       next.dailyTime = data.dailyTime;
     }
-    if (data.layout === "stacked") next.layout = "stacked";
-    else if (data.layout === "tabs") delete next.layout;
+    if (taskLayouts.includes(data.layout)) next.layout = data.layout;
     if (Object.hasOwn(data, "retentionDays")) {
       if (data.retentionDays === null) delete next.retentionDays;
       else if (taskRetentionOptions.includes(data.retentionDays) || (data.retentionDays === todo.retentionDays && savedRetentionValid(data.retentionDays))) {
@@ -305,6 +306,16 @@ export function taskAction(workspace, action, data) {
 
 export function taskToday(task, today = localTaskDay()) {
   return Boolean(task.focusDay === today || (task.dueDate && task.dueDate <= today) || task.planDate === today);
+}
+
+export function upcomingTaskDay(task, today) {
+  return [task.dueDate, task.planDate].filter(day => day > today).sort()[0] || "";
+}
+
+export function taskMatchesSection(task, section, today) {
+  if (section === "today") return taskToday(task, today);
+  if (section === "inbox") return !task.dueDate && !task.planDate;
+  return section === "upcoming" && Boolean(upcomingTaskDay(task, today));
 }
 
 export function taskReminderSchedule(task) {

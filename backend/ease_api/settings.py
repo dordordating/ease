@@ -23,6 +23,8 @@ class AISettings(BaseModel):
     max_translation_characters: int = Field(default=4000, ge=100, le=TRANSLATION_TEXT_LIMIT)
     max_output_tokens: int = Field(default=3000, ge=128, le=12_000)
     max_concurrent_translations: int = Field(default=2, ge=1, le=16)
+    monthly_ai_budget_cents: int = Field(default=0, ge=0, le=100_000_000)
+    ai_budget_hard_limit: bool = False
 
     @field_validator(
         "openrouter_model_economy", "openrouter_model_standard", "openrouter_model_premium",

@@ -43,6 +43,14 @@ The settings view applies changes to daily quotas, simultaneous AI requests, max
 
 The chart uses the existing quota counters, including requests reserved before a provider failure. Service activity records counts, response durations, and outcomes in hourly groups for 32 days. New activity is written about every 30 seconds. The console displays integration configuration separately from observed traffic. Credentials stay in the API environment, and these metrics contain no prompt, email, or workspace content.
 
+### API spending
+
+Open **API costs** at `/admin#costs` for the confirmed USD spend today and this UTC calendar month, a daily translation and assistant breakdown, and a forecast once three days of recorded data are available. Model costs include failed and fallback attempts that incurred a charge. The user directory can sort by month-to-date spend. Each account shows its daily cost, monthly cost, request count, and spend by service.
+
+The API saves OpenRouter’s reported `usage.cost` for each provider attempt. Each attempt keeps its request and generation identifiers, model, token counts, result status, and cost. When a response ends without a receipt, the API can look up the generation asynchronously. Unconfirmed costs stay visible in the report. Tracking starts with migration `009_api_costs.sql`. For earlier periods, use OpenRouter’s Activity export filtered to the Ease API key.
+
+Set a monthly USD budget in **Settings** to see in-panel alerts at 70% and 90%. The optional stop applies to new paid attempts, including a fallback, and preserves in-flight responses. It checks confirmed cost and reservations in PostgreSQL before sending to OpenRouter. Reservations use the listed model prices, the request size, and the maximum output length. The reported charge settles the reservation. An unresolved reservation counts toward the enforced budget for its billing month. A zero budget turns off budget enforcement and alerts. Translation on the device is available independently.
+
 ## Configure account verification emails
 
 In **Ease API → Environment Variables** in Coolify, configure a transactional SMTP sender with a verified address. Store the SMTP credentials as runtime secrets in Coolify. Allow outbound TCP to the selected SMTP port and redeploy the API. Confirm delivery by signing in from the extension with a test address.
@@ -98,7 +106,7 @@ IMAP pagination uses the previous page’s UID and mailbox validity. `/v1/mail/i
 
 Change the tier models and limits through the backend environment, then redeploy. The defaults are 30 requests per user per day, 200 total per day, 4,000 input characters, and 3,000 output tokens. A valid request reserves quota before the provider call and counts even if the provider fails. The daily counters reset at midnight UTC.
 
-PostgreSQL stores account metadata and daily aggregate request counts. Translation text and results are processed in memory. The OpenRouter key stays in the server configuration.
+PostgreSQL stores account metadata, daily aggregate request counts, and provider attempt costs. Translation text and results are processed in memory. The OpenRouter key stays in the server configuration.
 
 ## Markets data
 

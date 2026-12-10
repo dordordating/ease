@@ -1,4 +1,6 @@
-import { defaultTodo, localTaskDay, taskLimits, taskRetentionOptions, taskToday } from "./todo-store.js";
+import {
+  defaultTaskLayout, defaultTodo, localTaskDay, taskLimits, taskMatchesSection, taskRetentionOptions, taskToday, upcomingTaskDay
+} from "./todo-store.js";
 import { parseQuickTask } from "./todo-quick-add.js";
 import { calendarReminderLabel, calendarReminderOffsets } from "./calendar-timing.js";
 import { createTimePicker } from "./time-picker.js";
@@ -160,10 +162,10 @@ export function renderTodo(container, {
     choices.setAttribute("aria-label", t("todoLayout"));
     for (const [mode, label, symbol] of [["tabs", "todoLayoutTabs", "horizontal-tabs"], ["stacked", "todoLayoutStacked", "list"]]) {
       const choice = button(t(label), () => {
-        if ((state.layout ?? "tabs") !== mode) change("todo-preferences", { layout: mode });
+        if ((state.layout ?? defaultTaskLayout) !== mode) change("todo-preferences", { layout: mode });
       }, { glyph: symbol });
       choice.id = `todo-layout-${mode}`;
-      choice.setAttribute("aria-pressed", String((state.layout ?? "tabs") === mode));
+      choice.setAttribute("aria-pressed", String((state.layout ?? defaultTaskLayout) === mode));
       choices.append(choice);
     }
     layout.append(node("h3", "", t("todoLayout")), choices);
@@ -183,6 +185,9 @@ export function renderTodo(container, {
     const on = node("input");
     on.type = "checkbox";
     on.checked = Boolean(state.dailyTime);
+    const summaryHint = node("p", "todo-summary-hint", t("todoMorningHint"));
+    summaryHint.id = "todo-summary-hint";
+    on.setAttribute("aria-describedby", summaryHint.id);
     field.prepend(on);
     const time = createTimePicker({ locale, t, label: t("todoMorningTime"), value: state.dailyTime || "09:00", required: true });
     const retention = node("label", "field");
@@ -219,7 +224,7 @@ export function renderTodo(container, {
         save.disabled = false;
       }
     });
-    settings.append(field, time.element, retention, save);
+    settings.append(field, summaryHint, time.element, retention, save);
     const keys = node("div", "todo-panel");
     keys.append(node("h3", "", t("todoShortcut")), ...shortcuts());
     const actions = node("div", "todo-toolbar");
@@ -261,9 +266,7 @@ export function renderTodo(container, {
     });
   }
 
-  const upcomingDay = (task, today) => [task.dueDate, task.planDate].filter(day => day > today).sort()[0] || "";
-
-  function row(task, section) {
+  function row(task, section, today) {
     const item = node("li", "todo-item");
     item.dataset.taskId = task.id;
     item.dataset.done = String(task.done);
@@ -272,8 +275,13 @@ export function renderTodo(container, {
     const content = button("", () => openTask(task.id));
     content.className = "todo-item-open";
     content.replaceChildren(title);
-    const today = localTaskDay();
-    const date = section === "upcoming" ? upcomingDay(task, today) : task.dueDate || task.planDate;
+    const preview = task.notes?.trim().split(/\r\n?|\n|\u2028|\u2029/u, 1)[0].trim();
+    if (preview) {
+      const note = node("small", "todo-item-note", preview);
+      note.dir = "auto";
+      content.append(note);
+    }
+    const date = section === "upcoming" ? upcomingTaskDay(task, today) : task.dueDate || task.planDate;
     if (date) {
       const summary = node("small", "todo-item-date", dateText(date, date === task.dueDate ? task.dueTime : task.planTime));
       summary.dataset.overdue = String(!task.done && date === task.dueDate && date < today);
@@ -292,7 +300,7 @@ export function renderTodo(container, {
       }));
     }
     if (!task.done) {
-      const focused = task.focusDay === localTaskDay();
+      const focused = task.focusDay === today;
       const pin = button(t(focused ? "todoUnpin" : "todoPin"), () => change("focus-task", { id: task.id }), {
         glyph: "pin", compact: true
       });
@@ -303,9 +311,9 @@ export function renderTodo(container, {
     return item;
   }
 
-  function rows(items, section) {
+  function rows(items, section, today) {
     const list = node("ul", "todo-list");
-    list.append(...items.map(task => row(task, section)));
+    list.append(...items.map(task => row(task, section, today)));
     return list;
   }
 
@@ -399,28 +407,31 @@ export function renderTodo(container, {
     parent.append(agenda);
   }
 
-  function renderList(parent, section, stacked) {
-    const today = localTaskDay();
-    const nextDate = task => upcomingDay(task, today);
-    const filter = {
-      today: task => taskToday(task, today),
-      inbox: task => !task.dueDate && !task.planDate,
-      upcoming: nextDate
-    };
-    const matching = state.items.filter(task => (!labelFilter || task.labelIds?.includes(labelFilter))
-      && filter[section](task) && (!stacked || section === "today" || !taskToday(task, today)));
-    const open = matching.filter(task => !task.done);
+  function groupsFor(today, stacked) {
+    const items = labelFilter ? state.items.filter(task => task.labelIds?.includes(labelFilter)) : state.items;
+    return Object.fromEntries(Object.keys(views).map(section => {
+      const open = [];
+      const done = [];
+      for (const task of items) {
+        if (taskMatchesSection(task, section, today) && (!stacked || section === "today" || !taskToday(task, today))) {
+          (task.done ? done : open).push(task);
+        }
+      }
+      return [section, { open, done }];
+    }));
+  }
+
+  function renderList(parent, section, { open, done }, today) {
     if (section === "today") {
       if (!labelFilter) renderTodayAgenda(parent, today);
       open.sort((a, b) => Number(b.focusDay === today) - Number(a.focusDay === today)
         || (a.dueDate || a.planDate || today).localeCompare(b.dueDate || b.planDate || today)
         || (a.dueTime || a.planTime).localeCompare(b.dueTime || b.planTime));
     } else if (section === "upcoming") {
-      open.sort((a, b) => nextDate(a).localeCompare(nextDate(b)));
+      open.sort((a, b) => upcomingTaskDay(a, today).localeCompare(upcomingTaskDay(b, today)));
     }
-    if (open.length) parent.append(rows(open, section));
+    if (open.length) parent.append(rows(open, section, today));
     else parent.append(node("p", "todo-empty", t(labelFilter ? "todoEmptyFilter" : `todoEmpty${section[0].toUpperCase()}${section.slice(1)}`)));
-    const done = matching.filter(task => task.done);
     if (done.length) {
       const completed = node("details", "todo-agenda");
       completed.open = completedOpen.has(section);
@@ -428,26 +439,43 @@ export function renderTodo(container, {
         if (completed.open) completedOpen.add(section);
         else completedOpen.delete(section);
       });
-      completed.append(node("summary", "", `${t("todoCompleted")} · ${formatNumber.format(done.length)}`), rows(done, section));
+      completed.append(node("summary", "", `${t("todoCompleted")} · ${formatNumber.format(done.length)}`), rows(done, section, today));
       parent.append(completed);
     }
   }
 
-  function renderStack() {
+  function addCount(control, name, count, hide = false) {
+    const value = formatNumber.format(count);
+    const badge = node("span", "todo-count", value);
+    badge.dataset.empty = String(count === 0);
+    badge.setAttribute("aria-hidden", "true");
+    control.append(badge);
+    const setVisibility = hidden => {
+      badge.hidden = hidden;
+      control.setAttribute("aria-label", hidden ? name : `${name} · ${t("todoOpenCount", { count: value })}`);
+    };
+    setVisibility(hide);
+    return setVisibility;
+  }
+
+  function renderStack(groups, today) {
     for (const [section, label] of Object.entries(views)) {
       const group = node("details", "todo-section snippet-advanced");
       group.dataset.todoSection = section;
       group.open = !collapsed.has(section);
-      const summary = node("summary", "", t(label));
+      const name = t(label);
+      const summary = node("summary", "", name);
       summary.id = `todo-section-${section}`;
+      const hideCount = addCount(summary, name, groups[section].open.length, group.open);
       summary.addEventListener("click", event => {
         event.preventDefault();
         const closing = group.open;
         group.open = !closing;
+        hideCount(group.open);
         onCollapse(section, closing);
       });
       const content = node("div", "todo-section-content");
-      renderList(content, section, true);
+      renderList(content, section, groups[section], today);
       group.append(summary, content);
       body.append(group);
     }
@@ -471,24 +499,33 @@ export function renderTodo(container, {
     const inList = !task && !showingSettings;
     const focusedTab = document.activeElement?.dataset.todoView;
     const focusId = document.activeElement?.id;
-    const stacked = state.layout === "stacked";
+    const stacked = (state.layout ?? defaultTaskLayout) === "stacked";
     form.hidden = !inList;
     tabs.hidden = !inList || stacked;
     if (inList) renderFilters();
     else filters.hidden = true;
     settingsButton.setAttribute("aria-expanded", String(showingSettings));
-    tabs.replaceChildren(...Object.entries(views).map(([view, key]) => {
-      const choice = button(t(key), () => setView(view, () => tabs.querySelector(`[data-todo-view="${view}"]`).focus()));
-      choice.dataset.todoView = view;
-      choice.setAttribute("aria-pressed", String(view === current));
-      return choice;
-    }));
+    tabs.replaceChildren();
     body.replaceChildren();
     if (showingSettings) renderSettings();
     else if (task) renderDetail(task);
-    else if (stacked) renderStack();
-    else renderList(body, current, false);
-    if (focusedTab && inList) tabs.querySelector(`[data-todo-view="${focusedTab}"]`)?.focus({ preventScroll: true });
+    else {
+      const today = localTaskDay();
+      const groups = groupsFor(today, stacked);
+      if (stacked) renderStack(groups, today);
+      else {
+        for (const [view, key] of Object.entries(views)) {
+          const label = t(key);
+          const choice = button(label, () => setView(view, () => tabs.querySelector(`[data-todo-view="${view}"]`)?.focus()));
+          choice.dataset.todoView = view;
+          choice.setAttribute("aria-pressed", String(view === current));
+          addCount(choice, label, groups[view].open.length);
+          tabs.append(choice);
+        }
+        renderList(body, current, groups[current], today);
+      }
+    }
+    if (focusedTab && inList && !stacked) tabs.querySelector(`[data-todo-view="${focusedTab}"]`)?.focus({ preventScroll: true });
     else if (focusId && focusId !== input.id && ["todo-layout-", "todo-filter-", "todo-section-", "todo-checklist-"].some(prefix => focusId.startsWith(prefix))) {
       document.getElementById(focusId)?.focus({ preventScroll: true });
     }
@@ -505,7 +542,7 @@ export function renderTodo(container, {
   render();
   return {
     update(next, nextEvents) { state = next; events = nextEvents; render(); },
-    updateCollapsed() { if (state.layout === "stacked" && !detailId && !showingSettings) render(); },
+    updateCollapsed() { if ((state.layout ?? defaultTaskLayout) === "stacked" && !detailId && !showingSettings) render(); },
     openTask,
     quickAdd() { setView("inbox", titleFocus); },
     dispose() { settingsButton.removeEventListener("click", toggleSettings); }

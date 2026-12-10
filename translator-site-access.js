@@ -1,8 +1,8 @@
 import { handleEaseTranslationMessage, maxOnlineTranslationLength, onlineTranslationErrorCodes } from "./ease-api.js";
 import { isRtl, translate } from "./locales.js";
-import { maxTranslationLength, translationLanguagePreferences } from "./translator-engine.js";
+import { maxTranslationLength, translationLanguagePreferences, translatorLanguages } from "./translator-engine.js";
 import { readTranslationHistory, recordTranslationHistory } from "./translation-history-store.js";
-import { defaultTranslator, readWorkspace, translatorEngines } from "./workspace-data.js";
+import { defaultTranslator, readWorkspace, storageKey, translatorEngines } from "./workspace-data.js";
 
 const legacyScriptPrefix = "ease-translator-site-";
 const scriptId = "ease-translator-inline-global";
@@ -10,13 +10,14 @@ const scriptPath = "translator-inline.js";
 const httpsPattern = "https://*/*";
 const httpsPermission = { origins: [httpsPattern] };
 const inlineSettingsMessage = "ease-translator-inline-settings";
+const inlinePreferencesMessage = "ease-translator-inline-preferences";
 const inlineOnlineMessage = "ease-translator-inline-online";
 const inlineHistoryMessage = "ease-translator-inline-history";
 const requestIdPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu;
 const inlineLabels = [
-  "translatorRun", "translatorChrome", "translatorEconomy", "translatorStandard", "translatorPremium",
-  "translatorOutput", "translatorUnavailable", "translatorPairUnavailable", "translatorDetectionUnavailable",
-  "translatorNeedsDownload", "translatorDownloading", "translatorWorking", ...onlineTranslationErrorCodes, "close"
+  "translatorRun", "translatorEngine", "translatorTarget", "translatorChrome", "translatorEconomy", "translatorStandard", "translatorPremium",
+  "translatorMenu", "translatorOutput", "translatorUnavailable", "translatorPairUnavailable", "translatorDetectionUnavailable",
+  "translatorNeedsDownload", "translatorDownloading", "translatorWorking", "translatorInlineFailed", ...onlineTranslationErrorCodes, "close"
 ];
 const onlineErrorKeys = new Set(onlineTranslationErrorCodes);
 const activeOnlineRequests = new Map();
@@ -119,21 +120,50 @@ function contentSenderPage(sender) {
   return page;
 }
 
-async function activeSitePreferences(sender, page) {
+async function activeSiteContext(sender, page) {
   const [tab, workspace, permitted] = await Promise.all([
     chrome.tabs.get(sender.tab.id), readWorkspace(), chrome.permissions.contains(hostPermission(page))
   ]);
-  if (!tab.active || eligiblePage(tab.url)?.origin !== page.origin || !permitted) return null;
+  if (!tab?.active || eligiblePage(tab.url)?.origin !== page.origin || !permitted) return null;
   const preferences = { ...defaultTranslator, ...workspace.translator };
   const globallyEnabled = preferences.inlineEnabled === true;
   const legacyEnabled = Array.isArray(preferences.inlineSites) && preferences.inlineSites.includes(page.origin);
   if (!globallyEnabled && !legacyEnabled) return null;
+  // Previously enabled individual sites were granted for on-device translation.
+  const engines = globallyEnabled ? translatorEngines : [defaultTranslator.engine];
+  return { workspace, preferences, engines };
+}
+
+function sitePreferences(context, choices = {}) {
+  if (!context || !choices || typeof choices !== "object" || Array.isArray(choices)) return null;
+  const { workspace, preferences, engines } = context;
+  const { engine, target } = choices;
+  if ((engine !== undefined && !engines.includes(engine))
+    || (target !== undefined && !translatorLanguages.includes(target))) return null;
   return {
-    ...translationLanguagePreferences(preferences),
-    // Previously enabled sites were granted for on-device translation.
-    engine: globallyEnabled && translatorEngines.includes(preferences.engine) ? preferences.engine : defaultTranslator.engine,
-    locale: workspace.locale
+    ...translationLanguagePreferences(preferences, { target }),
+    engine: engine ?? (engines.includes(preferences.engine) ? preferences.engine : defaultTranslator.engine),
+    locale: workspace.locale, engines
   };
+}
+
+async function activeSitePreferences(sender, page, choices) {
+  return sitePreferences(await activeSiteContext(sender, page), choices);
+}
+
+function saveInlinePreferences({ choices }, sender, page, queueWorkspace) {
+  return queueWorkspace(async () => {
+    const context = await activeSiteContext(sender, page);
+    const settings = sitePreferences(context, choices);
+    if (!settings || (choices?.engine === undefined && choices?.target === undefined)) return { ok: false };
+    const { workspace, preferences } = context;
+    const { target, source } = settings;
+    const engine = choices.engine ?? preferences.engine;
+    if (engine !== preferences.engine || target !== preferences.target || source !== preferences.source) {
+      await chrome.storage.local.set({ [storageKey]: { ...workspace, translator: { ...preferences, engine, source, target } } });
+    }
+    return { ok: true };
+  });
 }
 
 function inlineTargetLabel({ locale, target }) {
@@ -141,13 +171,15 @@ function inlineTargetLabel({ locale, target }) {
   return translate(locale, "translatorOutputTo", { language });
 }
 
-async function activeSiteSettings(sender, page) {
-  const settings = await activeSitePreferences(sender, page);
+async function activeSiteSettings(sender, page, choices) {
+  const settings = await activeSitePreferences(sender, page, choices);
   if (!settings) return null;
   const { engine, locale } = settings;
   const limit = new Intl.NumberFormat(locale).format(engine === "chrome" ? maxTranslationLength : maxOnlineTranslationLength);
+  const names = new Intl.DisplayNames([locale], { type: "language" });
   return {
     ...settings,
+    targets: translatorLanguages.map(code => [code, names.of(code)]).sort((a, b) => a[1].localeCompare(b[1], locale)),
     targetLabel: inlineTargetLabel(settings),
     historyEnabled: engine === "chrome" && await historyEnabled(),
     dir: isRtl(locale) ? "rtl" : "ltr",
@@ -179,12 +211,13 @@ function recordResult(text, translated, settings, isCurrent) {
 
 async function handleInlineHistory(message, sender, page) {
   if (typeof sender.documentId !== "string" || !sender.documentId) return;
-  const settings = await activeSitePreferences(sender, page);
   const expected = message.settings;
+  const choices = { engine: "chrome", target: expected?.target };
+  const settings = await activeSitePreferences(sender, page, choices);
   if (settings?.engine !== "chrome" || !expected
     || settings.source !== expected.source || settings.target !== expected.target || settings.locale !== expected.locale) return;
   await recordResult(message.text, { text: message.translation, source: message.source }, settings, async () => (
-    sameSettings(await activeSitePreferences(sender, page), settings)
+    sameSettings(await activeSitePreferences(sender, page, choices), settings)
   ));
 }
 
@@ -201,7 +234,7 @@ function cancelInlineTab(tabId) {
 }
 
 function handleInlineOnline(message, sender, page, respond) {
-  const { requestId, text } = message;
+  const { requestId, text, choices } = message;
   if (!sender.documentId || typeof requestId !== "string" || !requestIdPattern.test(requestId)) {
     respond({ ok: false, code: "translatorFailed" });
     return false;
@@ -224,7 +257,7 @@ function handleInlineOnline(message, sender, page, respond) {
   const pending = { id: crypto.randomUUID(), tabId: sender.tab.id, cancelled: false, started: false };
   activeOnlineRequests.set(key, pending);
   async function run() {
-    const settings = await activeSitePreferences(sender, page);
+    const settings = await activeSitePreferences(sender, page, choices);
     if (!settings || settings.engine === "chrome" || pending.cancelled) {
       return { ok: false, code: "translatorOnlineUnavailable" };
     }
@@ -234,14 +267,14 @@ function handleInlineOnline(message, sender, page, respond) {
     const answer = await new Promise((resolve) => handleEaseTranslationMessage({
       requestId: pending.id, text, source: settings.source, target: settings.target, engine: settings.engine
     }, resolve));
-    const latest = await activeSitePreferences(sender, page);
+    const latest = await activeSitePreferences(sender, page, choices);
     if (pending.cancelled || !sameSettings(latest, settings)) {
       return { ok: false, code: "translatorOnlineUnavailable" };
     }
     if (answer?.ok && typeof answer.result?.text === "string") {
       if (saveHistory) {
         await Promise.resolve(recordResult(text, answer.result, settings, async () => {
-          const current = await activeSitePreferences(sender, page);
+          const current = await activeSitePreferences(sender, page, choices);
           return !pending.cancelled && sameSettings(current, settings);
         })).catch(() => {});
       }
@@ -257,7 +290,7 @@ function handleInlineOnline(message, sender, page, respond) {
   return true;
 }
 
-export function registerTranslatorSiteHandlers() {
+export function registerTranslatorSiteHandlers(queueWorkspace) {
   const restore = () => restoreInlineRegistration().catch(() => {});
   chrome.runtime.onInstalled?.addListener(restore);
   chrome.runtime.onStartup?.addListener(restore);
@@ -266,15 +299,19 @@ export function registerTranslatorSiteHandlers() {
     if (change.status === "loading") cancelInlineTab(tabId);
   });
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
-    if (message?.type !== inlineSettingsMessage && message?.type !== inlineOnlineMessage && message?.type !== inlineHistoryMessage) return;
+    if (![inlineSettingsMessage, inlinePreferencesMessage, inlineOnlineMessage, inlineHistoryMessage].includes(message?.type)) return;
     const page = contentSenderPage(sender);
     if (!page) return;
     if (message.type === inlineOnlineMessage) return handleInlineOnline(message, sender, page, respond);
+    if (message.type === inlinePreferencesMessage) {
+      saveInlinePreferences(message, sender, page, queueWorkspace).then(respond, () => respond({ ok: false }));
+      return true;
+    }
     if (message.type === inlineHistoryMessage) {
       handleInlineHistory(message, sender, page).then(() => respond({ ok: true }), () => respond({ ok: false }));
       return true;
     }
-    activeSiteSettings(sender, page).then((settings) => respond({ settings }), () => respond({ settings: null }));
+    activeSiteSettings(sender, page, message.choices).then((settings) => respond({ settings }), () => respond({ settings: null }));
     return true;
   });
 }

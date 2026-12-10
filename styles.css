@@ -1477,6 +1477,66 @@ html[dir="rtl"] .snippet-text > :is(strong, span) {
   max-inline-size: 100%;
 }
 
+.account-email {
+  gap: 8px;
+}
+
+.account-email:not(.account-email-verified) .account-sync-status {
+  display: none;
+}
+
+.account-email-form,
+.account-email-field {
+  display: grid;
+  gap: 7px;
+  min-inline-size: 0;
+  inline-size: 100%;
+}
+
+.account-email-field {
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 650;
+}
+
+.account-email-field input {
+  min-inline-size: 0;
+  min-block-size: 36px;
+  padding: 5px 9px;
+  border: 1px solid var(--stroke-subtle);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+.account-email-field .account-email-code {
+  font-family: ui-monospace, monospace;
+  font-size: 17px;
+  letter-spacing: 0.32em;
+  text-align: center;
+}
+
+.account-email-actions,
+.account-email-recovery {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.account-email-recovery .secondary-button {
+  border-color: transparent;
+  background: transparent;
+}
+
+.account-email-recovery .secondary-button:hover:not(:disabled) {
+  border-color: var(--stroke-subtle);
+}
+
+.account-email-address {
+  font-size: 12px;
+  unicode-bidi: isolate;
+}
+
 .account-error {
   display: flex;
   flex-wrap: wrap;
@@ -4746,7 +4806,7 @@ body[data-surface] :is(.app, .editor-dialog, .folder-context-menu[popover], .toa
   zoom: var(--workspace-zoom, 1);
 }
 
-body[data-surface="panel"] .app {
+body:is([data-surface="panel"], [data-surface="mail-reader"]) .app {
   min-block-size: calc(100vh / var(--workspace-zoom, 1));
 }
 
@@ -4759,7 +4819,7 @@ body[data-surface="popup"] .module-tabs {
   max-block-size: calc(min(100vh, var(--popup-height)) / var(--workspace-zoom, 1));
 }
 
-body[data-surface="panel"] .module-tabs {
+body:is([data-surface="panel"], [data-surface="mail-reader"]) .module-tabs {
   max-block-size: calc(100vh / var(--workspace-zoom, 1));
 }
 
@@ -5096,7 +5156,11 @@ button.mail-row-open:hover {
 
 .mail-reader h3 {
   margin: 0;
+}
+
+.mail-reader > :is(h3, .mail-hint[dir]) {
   overflow-wrap: anywhere;
+  text-align: match-parent;
 }
 
 .mail-message-body {
@@ -5161,34 +5225,38 @@ button.mail-row-open:hover {
   background: #fff;
 }
 
-body[data-surface="panel"] .app:has(.mail-reader:not([hidden])) {
+body[data-surface="mail-reader"] .app > :is(header, .workspace) {
+  inline-size: min(100%, 1080px);
+  padding-inline: clamp(12px, 3vw, 36px);
+}
+
+body:is([data-surface="panel"], [data-surface="mail-reader"]) .app:has(.mail-reader:not([hidden])) {
   block-size: calc(100vh / var(--workspace-zoom, 1));
 }
 
-body[data-surface="panel"] .workspace:has(.mail-reader:not([hidden])),
-body[data-surface="panel"] .mail-module:has(.mail-reader:not([hidden])),
-body[data-surface="panel"] .mail-reader:not([hidden]) {
+body:is([data-surface="panel"], [data-surface="mail-reader"]) :is(.workspace, .mail-module):has(.mail-reader:not([hidden])),
+body:is([data-surface="panel"], [data-surface="mail-reader"]) .mail-reader:not([hidden]) {
   display: flex;
   flex-direction: column;
   min-block-size: 0;
 }
 
-body[data-surface="panel"] .workspace:has(.mail-reader:not([hidden])) {
+body:is([data-surface="panel"], [data-surface="mail-reader"]) .workspace:has(.mail-reader:not([hidden])) {
   overflow: auto;
 }
 
-body[data-surface="panel"] .mail-module:has(.mail-reader:not([hidden])),
-body[data-surface="panel"] .mail-reader:not([hidden]) {
+body:is([data-surface="panel"], [data-surface="mail-reader"]) .mail-module:has(.mail-reader:not([hidden])),
+body:is([data-surface="panel"], [data-surface="mail-reader"]) .mail-reader:not([hidden]) {
   flex: 1;
 }
 
-body[data-surface="panel"] .mail-reader > :is(.mail-html-frame, .mail-message-body) {
+body:is([data-surface="panel"], [data-surface="mail-reader"]) .mail-reader > :is(.mail-html-frame, .mail-message-body) {
   flex: 1 0 180px;
   block-size: auto;
   overflow: auto;
 }
 
-body[data-surface="panel"] .mail-reader > .mail-attachments {
+body:is([data-surface="panel"], [data-surface="mail-reader"]) .mail-reader > .mail-attachments {
   flex: none;
   max-block-size: min(180px, 28vh);
   overflow: auto;
@@ -5301,18 +5369,44 @@ body[data-surface="panel"] .mail-reader > .mail-attachments {
 
 .todo-tabs button {
   justify-content: center;
+  gap: 4px;
   min-inline-size: 0;
   min-block-size: 26px;
+  padding-inline: 5px;
   border-color: transparent;
   background: transparent;
   white-space: normal;
 }
+
+.todo-tabs button > span:first-child { overflow-wrap: anywhere; }
 
 .todo-tabs [aria-pressed="true"] {
   border-color: var(--stroke-subtle);
   background: var(--surface);
   color: var(--accent);
 }
+
+.todo-count {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  min-inline-size: 17px;
+  padding: 1px 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--muted) 12%, transparent);
+  color: var(--muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.todo-tabs [aria-pressed="true"] > .todo-count[data-empty="false"] {
+  background: var(--accent-wash);
+  color: var(--accent);
+}
+
+.todo-count[data-empty="true"] { background: transparent; }
 
 .todo-list {
   overflow: hidden;
@@ -5359,6 +5453,16 @@ body[data-surface="panel"] .mail-reader > .mail-attachments {
 .todo-item-title {
   flex-basis: 100%;
   font-size: 12px;
+}
+
+.todo-item-note {
+  flex: 0 0 100%;
+  min-inline-size: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .todo-item-date,
@@ -5652,6 +5756,9 @@ body[data-surface="panel"] .mail-reader > .mail-attachments {
   color: var(--text);
 }
 
+.todo-section > summary > .todo-count { margin-inline-start: auto; }
+.todo-section > summary:has(.todo-count:not([hidden]))::after { margin-inline-start: 2px; }
+
 .todo-section .todo-empty {
   border-color: transparent;
 }
@@ -5668,6 +5775,12 @@ body[data-surface="panel"] .mail-reader > .mail-attachments {
 .todo-overnight {
   color: var(--muted);
   font-size: 10px;
+}
+
+.todo-summary-hint {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
 }
 
 .date-picker-trigger {

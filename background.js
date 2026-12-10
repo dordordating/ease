@@ -17,7 +17,7 @@ import { registerClipboardHistoryHandlers, suppressClipboardHistoryText } from "
 import { translationLanguagePreferences } from "./translator-engine.js";
 import {
   assistantHistoryMessage, assistantPort, easeTranslationMessage, handleAssistantHistoryMessage, handleAssistantPort,
-  handleEaseTranslationMessage, registerEaseSessionHandlers
+  handleEaseTranslationMessage, registerEaseSessionHandlers, registerEmailAccountHandlers
 } from "./ease-api.js";
 import { changeHome } from "./home-store.js";
 import { registerAssistantSourceHandlers } from "./home-sources.js";
@@ -50,12 +50,13 @@ import {
 
 let pendingWrite = Promise.resolve();
 registerEaseSessionHandlers();
+registerEmailAccountHandlers(queueWorkspace, fromWorkspacePage);
 registerAssistantSourceHandlers();
-registerGoogleProviderHandlers(account => queueWorkspace(() => activateWorkspaceAccount(account)));
+registerGoogleProviderHandlers();
 registerTranslatorSelectionHandlers();
 registerTranslationHistoryHandlers();
 registerClipboardHistoryHandlers();
-registerTranslatorSiteHandlers();
+registerTranslatorSiteHandlers(queueWorkspace);
 registerCalendarReminderHandlers();
 registerFlashcardReminderHandlers();
 registerTodoHandlers(queueWorkspace);

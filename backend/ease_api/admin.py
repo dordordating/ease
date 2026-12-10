@@ -41,11 +41,12 @@ class UsersQuery(AdminInput):
     query: str = Field(default="", max_length=100)
     locale: str = Field(default="", max_length=30)
     page: int = Field(default=1, ge=1, le=50_000)
+    sort: Literal["active", "cost"] = "active"
 
 
 class ConfigurationWrite(AdminInput):
     revision: int = Field(ge=0, le=9_007_199_254_740_991)
-    changes: dict[str, int | str] = Field(min_length=1, max_length=len(AISettings.model_fields))
+    changes: dict[str, int | str | bool] = Field(min_length=1, max_length=len(AISettings.model_fields))
 
 
 def configuration_payload(active: Snapshot, defaults: AISettings) -> dict:
@@ -161,8 +162,17 @@ def admin_router(settings: Settings) -> APIRouter:
     @authenticated.post("/users")
     async def users(payload: UsersQuery, request: Request):
         state = request.app.state
-        result = await state.admin_store.users(payload.query.strip(), payload.locale, payload.page, 20)
+        result = await state.admin_store.users(payload.query.strip(), payload.locale, payload.page, 20, payload.sort)
         result["daily_limit"] = (await state.live_ai.read()).values.user_daily_limit
+        return result
+
+    @authenticated.get("/costs")
+    async def costs(request: Request, period: Literal["month", "7", "30"] = "month"):
+        state = request.app.state
+        active = await state.live_ai.read()
+        result = await state.admin_store.costs(period)
+        result["budget_cents"] = active.values.monthly_ai_budget_cents
+        result["hard_limit"] = active.values.ai_budget_hard_limit
         return result
 
     @authenticated.get("/config")

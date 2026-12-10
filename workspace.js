@@ -18,6 +18,7 @@ import { renderMarkets } from "./markets.js";
 import { inboxMessages, renderMail } from "./mail.js";
 import { htmlText, mailMessageLink, senderAddress } from "./mail-api.js";
 import { mailMessage, mailUpdateKey } from "./mail-background.js";
+import { mailReaderSurface, readMailReaderTab } from "./mail-reader-tab.js";
 import { marketAlertStateKey, readMarketAlertState } from "./markets-alerts.js";
 import { marketLabel, workspaceMarketInstruments } from "./markets-store.js";
 import { flashcardFieldLimits } from "./flashcard-store.js";
@@ -30,7 +31,8 @@ import { shoppingMessage } from "./shopping-background.js";
 import { shoppingNotificationPermission } from "./shopping-digikala.js";
 import { restoreShopping, shoppingObservationKey, shoppingProductUrl, shoppingReadErrors } from "./shopping-store.js";
 import { shoppingPaymentKey, shoppingPurchaseKey, shoppingPurchaseView, shoppingWatchStatus } from "./shopping-purchase-store.js";
-import { workspaceOwnerKey } from "./workspace-accounts.js";
+import { accountStorageKey, emailChallengeKey, emailReauthKey, getWorkspaceAccount, workspaceOwnerKey } from "./workspace-accounts.js";
+import { renderEmailAccount } from "./account-email.js";
 import { renderTranslationHistory } from "./translation-history-view.js";
 import { clipboardHistoryKey, clipboardHistoryMessage, loadClipboardHistory } from "./clipboard-history-store.js";
 import { initClipboardHistoryView } from "./clipboard-history-view.js";
@@ -40,8 +42,7 @@ import { workspaceSyncMessage, workspaceSyncStorageKey } from "./workspace-sync.
 import { renderWorkspaceSync } from "./workspace-sync-ui.js";
 import { initWorkspaceZoom, renderWorkspaceZoomControl } from "./workspace-zoom.js";
 import { paintBrand } from "./brand.js";
-import { accountStorageKey, calendarConnectionKeys, loadConnectedEvents, renderAccount, renderCalendarConnections } from "./connections.js";
-import { getGoogleAccount, signInGoogle } from "./providers.js";
+import { calendarConnectionKeys, loadConnectedEvents, renderCalendarConnections } from "./connections.js";
 import { icon } from "./icons.js";
 import { deviceUnlockAvailable, readDeviceUnlock, registerDeviceUnlock } from "./vault-device.js";
 import { vaultPinAttemptsStorageKey, vaultPolicyFor, vaultSessionStorageKey } from "./vault-session.js";
@@ -61,6 +62,7 @@ const panelButton = document.querySelector("#panel-button");
 const settingsButton = document.querySelector("#settings-button");
 const workspaceRoute = new URLSearchParams(location.search);
 const inPanel = workspaceRoute.get("surface") === "panel";
+const inMailReader = workspaceRoute.get("surface") === mailReaderSurface;
 
 const clipboard = modules[0];
 const lastWorkspaceTabKey = "easeLastWorkspaceTab";
@@ -71,7 +73,7 @@ const library = { id: "library", icon: "plus" };
 const settings = { id: "settings", icon: "settings" };
 const destinations = [home, ...modules, library, settings];
 let workspace = defaultWorkspace;
-let activePage = home.id;
+let activePage = inMailReader ? "mail" : home.id;
 let lastWorkspaceTab = home.id;
 let activeFolder = "all";
 let clipboardHistory = { enabled: false, entries: [] };
@@ -123,6 +125,7 @@ let mailAccounts = [];
 let mailController;
 let mailLocale;
 let mailReadVersion = 0;
+let mailReaderDraftKey;
 let pendingMailReply;
 const translatorDraft = {};
 let translatorAccountId = null;
@@ -140,10 +143,10 @@ let protectedDialogFolder;
 let protectedDialogSnippet;
 let supportsDeviceUnlock = false;
 
-document.body.dataset.surface = inPanel ? "panel" : "popup";
+document.body.dataset.surface = inMailReader ? mailReaderSurface : inPanel ? "panel" : "popup";
 panelButton.hidden = inPanel;
 chrome.windows.getCurrent().then((window) => { currentWindowId = window.id; }).catch(() => {});
-if (!inPanel) {
+if (!inPanel && !inMailReader) {
   chrome.runtime.getContexts({ contextTypes: ["POPUP"], documentUrls: [location.href] })
     .then((contexts) => { inToolbarPopup = contexts.length > 0; }).catch(() => {});
 }
@@ -1122,7 +1125,7 @@ function renderSettings() {
   storage.append(glyph("device", "module-glyph"), copy);
   list.append(storage);
   view.append(list);
-  accountRefresh = renderAccount(list, t, reportError, { inToolbarPopup });
+  accountRefresh = renderEmailAccount(list, { t, locale: workspace.locale, reportError });
   workspaceSyncRefresh = renderWorkspaceSync(list.querySelector("#ease-account"), {
     locale: workspace.locale, dateLocale: workspaceDateLocale(), t, send: sendWorkspaceSync
   });
@@ -1373,6 +1376,7 @@ function render() {
   root.dataset.palette = workspace.palette;
   root.dataset.density = workspace.density;
   root.dataset.size = workspace.size;
+  if (inMailReader) document.title = `Ease · ${t("mail")}`;
   workspaceZoom.update({ zoom: workspace.zoom });
   if (logo.dataset.palette !== workspace.palette) {
     const canvas = node("canvas");
@@ -1541,7 +1545,7 @@ function render() {
       onHistory: (entry) => updateTranslationHistory("record", entry),
       onHistoryToggle: (enabled) => updateTranslationHistory("set-enabled", { enabled }),
       onShortcut: openChromeShortcuts,
-      onSignIn: signInForTranslation
+      onSignIn: openAccountSettings
     });
     translatorSiteController = renderTranslatorSites(body.querySelector(".translator-settings-view"), {
       t, icon, enabled: inlineTranslatorEnabled(),
@@ -1673,7 +1677,7 @@ function render() {
     pendingMailReply = undefined;
     mailController = renderMail(view, {
       dateLocale, t, icon, settingsButton: mailSettings, composeButton: composeMail, accounts: mailAccounts, send: sendMail,
-      replyDraft,
+      replyDraft, wideView: inMailReader, draftKey: mailReaderDraftKey,
       followUp: followUpMail, followUpTask: followUpTodo, askAssistant: askAboutMail, requestInWorker: inToolbarPopup,
       openMenu: (anchor, populate) => openWorkspaceMenu(anchor, undefined, t("mailActions"), populate),
       confirmDelete: (subject, remove) => {
@@ -1743,10 +1747,7 @@ function showHome(dateLocale) {
         editor.showModal();
         editor.querySelector(".dialog-footer .secondary-button").focus();
       },
-      onSignIn: async () => {
-        try { return await signInWorkspaceAccount(); }
-        catch (error) { reportError(error?.code ?? "accountFailed"); return false; }
-      },
+      onSignIn: openAccountSettings,
       reportError
     });
   }
@@ -1996,6 +1997,33 @@ function sendMail(action, data) {
   return chrome.runtime.sendMessage({ type: mailMessage, action, ...data });
 }
 
+function cachedMailMessage(account, folder, id, uidValidity) {
+  return inboxMessages([account], folder).find(item => item.id === id && (item.uidValidity ?? "") === uidValidity);
+}
+
+function taskMailMessage(task, account) {
+  const { messageId, folder, uidValidity = "", senderAddress, url } = task.source;
+  const cached = cachedMailMessage(account, folder, messageId, uidValidity);
+  return {
+    ...(cached ?? {
+      id: messageId, accountId: account.id, provider: account.provider, email: account.email, folder, uidValidity,
+      subject: task.title, sender: senderAddress, unread: false, url: mailMessageLink(account.provider, url)
+    }), taskId: task.id
+  };
+}
+
+function messageForMailReader(reference) {
+  if (!reference) return null;
+  const { accountId, id, folder, uidValidity, taskId } = reference;
+  const account = mailAccounts.find(item => item.id === accountId);
+  if (!account) return null;
+  if (!taskId) return cachedMailMessage(account, folder, id, uidValidity);
+  const task = workspace.todo?.items.find(item => item.id === taskId);
+  const source = task?.source;
+  return source?.kind === "mail" && source.accountId === accountId && source.folder === folder
+    && source.messageId === id && (source.uidValidity ?? "") === uidValidity ? taskMailMessage(task, account) : null;
+}
+
 async function refreshMailSnapshot() {
   const version = ++mailReadVersion;
   const answer = await sendMail("read").catch(() => null);
@@ -2205,14 +2233,7 @@ async function openTodoSource(task) {
     const account = mailAccounts.find(item => item.id === source.accountId);
     if (account) {
       switchTo("mail", false);
-      const cached = inboxMessages([account], source.folder).find(item => item.id === source.messageId
-        && (item.uidValidity || "") === source.uidValidity);
-      mailController?.showMessage({
-        ...(cached ?? {
-          id: source.messageId, accountId: account.id, provider: account.provider, email: account.email, folder: source.folder,
-          subject: task.title, sender: source.senderAddress, unread: false, url: mailMessageLink(account.provider, source.url)
-        }), taskId: task.id
-      }, () => openTodoTask(task.id));
+      mailController?.showMessage(taskMailMessage(task, account), () => openTodoTask(task.id));
       return;
     }
     const link = mailMessageLink(null, source.url);
@@ -2546,22 +2567,14 @@ function inlineTranslatorEnabled() {
   return workspace.translator?.inlineEnabled === true;
 }
 
-async function signInWorkspaceAccount() {
-  const account = await signInGoogle({ requestFromPage: !inToolbarPopup && inPanel });
-  translatorAccountId = account?.id ?? null;
-  translatorController?.update({ accountId: translatorAccountId });
-  refreshHome();
-  return Boolean(translatorAccountId);
-}
-
-async function signInForTranslation() {
-  try {
-    return await signInWorkspaceAccount();
-  } catch {
-    switchTo("settings", false);
-    document.getElementById("ease-account")?.scrollIntoView({ block: "nearest" });
-    return false;
-  }
+function openAccountSettings() {
+  switchTo("settings", false);
+  const account = document.getElementById("ease-account");
+  accountRefresh?.().then(() => {
+    account?.scrollIntoView({ block: "nearest" });
+    account?.querySelector("input")?.focus({ preventScroll: true });
+  }).catch(() => reportError("accountFailed"));
+  return false;
 }
 
 function openChromeShortcuts() {
@@ -2598,7 +2611,7 @@ async function saveTranslation(snippet) {
 }
 
 async function receiveTranslationSelection() {
-  if (!workspaceInitialized || editor.open) return;
+  if (inMailReader || !workspaceInitialized || editor.open) return;
   const selectedText = await takeTranslatorSelection();
   if (selectedText === null) return;
   showTranslationSelection(selectedText);
@@ -3416,10 +3429,11 @@ document.addEventListener("keydown", (event) => {
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === "session" && changes[mailUpdateKey]) refreshMailSnapshot();
+  if (area === "session" && changes[mailUpdateKey] && (!inMailReader || workspaceInitialized)) refreshMailSnapshot();
   if (area === "session" && changes[vaultSessionStorageKey]) refreshWorkspace();
+  if (area === "session" && changes[emailChallengeKey]) accountRefresh?.().catch(() => reportError("accountFailed"));
   if (area === "session" && changes[translatorSelectionKey]?.newValue) receiveTranslationSelection();
-  if (area === "session" && !inPanel && workspaceInitialized && !editor.open && document.hasFocus()
+  if (area === "session" && !inPanel && !inMailReader && workspaceInitialized && !editor.open && document.hasFocus()
     && Object.keys(changes).some(key => key.startsWith(quickTaskKey) && changes[key].newValue)) {
     takeQuickTask().then(received => { if (received) focusQuickTask(); });
   }
@@ -3480,9 +3494,9 @@ chrome.storage.onChanged.addListener((changes, area) => {
     const storage = document.getElementById("workspace-local-storage");
     if (storage) storage.hidden = Boolean(translatorAccountId);
     if (query) render();
-    accountRefresh?.().catch(() => reportError("accountFailed"));
     workspaceSyncRefresh?.();
   }
+  if (changes[accountStorageKey] || changes[emailReauthKey]) accountRefresh?.().catch(() => reportError("accountFailed"));
 });
 watchAssistantHistory(event => {
   if (query && event?.accountId === translatorAccountId && ["add", "finish", "remove", "clear"].includes(event.change)) render();
@@ -3497,10 +3511,10 @@ if (inPanel) chrome.runtime.onMessage?.addListener((message, sender) => {
   if (workspaceInitialized && sender.id === chrome.runtime.id && message?.type === assistantSourceReady
     && message.windowId === currentWindowId) receiveHomeSource();
 });
-const initialTranslationSelection = await takeTranslatorSelection();
+const initialTranslationSelection = inMailReader ? null : await takeTranslatorSelection();
 if (initialTranslationSelection !== null) activePage = "translate";
 const [initialAccount, initialHistory, initialMarketAlerts, launchState, savedCollapse, savedShopping] = await Promise.all([
-  getGoogleAccount().catch(() => null), readTranslationHistory().catch(() => null), readMarketAlertState().catch(() => ({})),
+  getWorkspaceAccount().catch(() => null), readTranslationHistory().catch(() => null), readMarketAlertState().catch(() => ({})),
   chrome.storage.local.get([lastWorkspaceTabKey, toolsWelcomeKey]).catch(() => ({})),
   chrome.storage.local.get(taskSections.map(collapsedTaskKey)).catch(() => ({})),
   chrome.storage.local.get(workspaceOwnerKey).then(async result => {
@@ -3519,11 +3533,21 @@ shoppingPurchases = savedShopping.purchases;
 shoppingPayment = savedShopping.payment;
 lastWorkspaceTab = launchState[lastWorkspaceTabKey] ?? home.id;
 toolsWelcomePending ??= launchState[toolsWelcomeKey] === true;
-await refreshWorkspace(undefined, initialTranslationSelection === null ? lastWorkspaceTab : undefined);
+let initialMailReference;
+if (inMailReader) {
+  const [reader] = await Promise.all([readMailReaderTab().catch(() => ({})), refreshMailSnapshot()]);
+  initialMailReference = reader.reference;
+  mailReaderDraftKey = reader.draftKey;
+}
+await refreshWorkspace(undefined, !inMailReader && initialTranslationSelection === null ? lastWorkspaceTab : undefined);
 workspaceInitialized = true;
-refreshMailSnapshot();
+if (!inMailReader) refreshMailSnapshot();
 sendWorkspaceSync("wake").catch(() => {});
-if (initialTranslationSelection !== null) {
+if (inMailReader) {
+  const message = messageForMailReader(initialMailReference);
+  if (message) mailController?.showMessage(message);
+  else reportError("mailReadFailed");
+} else if (initialTranslationSelection !== null) {
   rememberWorkspaceTab("translate");
   showTranslationSelection(initialTranslationSelection);
 } else if (workspaceRoute.get("quickTask") === "1" || (!inPanel && await takeQuickTask())) {
@@ -3555,8 +3579,7 @@ if (initialTranslationSelection !== null) {
     else reportError("spaceGroupPermission");
   }
 } else if (workspaceRoute.get("open") === "account") {
-  switchTo("settings", false);
-  document.getElementById("ease-account")?.scrollIntoView({ block: "nearest" });
+  openAccountSettings();
 } else if (workspaceRoute.get("open") === "calendar") {
   switchTo("calendar", false);
   document.getElementById("calendar-settings-button")?.click();

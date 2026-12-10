@@ -107,11 +107,15 @@ export async function readDigikalaInTab(tabId, kind, option = null) {
   return result;
 }
 
-export async function withDigikalaTab(work) {
+export async function readyDigikalaTabId() {
   const existing = await chrome.tabs.query({ url: `${digikalaStorefront}/*` });
-  const ready = existing.find(tab => Number.isInteger(tab.id) && tab.status === "complete" && !tab.pendingUrl
-    && !tab.incognito && isDigikalaPage(tab.url));
-  if (ready) return work(ready.id);
+  return existing.find(tab => Number.isInteger(tab.id) && tab.status === "complete" && !tab.pendingUrl
+    && !tab.incognito && !tab.discarded && isDigikalaPage(tab.url))?.id;
+}
+
+export async function withDigikalaTab(work) {
+  const readyId = await readyDigikalaTabId();
+  if (readyId !== undefined) return work(readyId);
 
   const url = digikalaStorefront + "/";
   const { id, incognito } = await chrome.tabs.create({ url, active: false });

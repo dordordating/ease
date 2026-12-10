@@ -23,6 +23,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .admin import ADMIN_HEADERS, admin_router
 from .admin_store import AdminStore
+from .api_costs import APICosts, BudgetExceeded, CostAccountingUnavailable
 from .assistant import AssistantHistoryChange, AssistantRequest, assistant_line, assistant_validation_fields, stream_assistant
 from .assistant_lookups import AssistantLookups
 from .auth import GoogleAuthUnavailable, InvalidGoogleCredential, issue_session, validate_session, verify_google_access_token
@@ -277,10 +278,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 follow_redirects=False,
             ) as client:
                 app.state.http = client
+                costs = APICosts(database, client, settings.openrouter_api_key.get_secret_value())
+                app.state.api_costs = costs
                 demo_key = settings.coingecko_demo_api_key
                 app.state.markets = MarketsService(client, demo_key.get_secret_value() if demo_key else None)
                 app.state.assistant_lookups = AssistantLookups(client, app.state.markets)
                 cleanup = asyncio.create_task(maintain_expiring_data(database, admin_store))
+                reconciliation = asyncio.create_task(costs.maintain())
                 stop = asyncio.Event()
                 flusher = asyncio.create_task(flush_activity_periodically(activity, admin_store, stop))
                 try:
@@ -288,8 +292,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 finally:
                     stop.set()
                     cleanup.cancel()
+                    reconciliation.cancel()
                     with suppress(asyncio.CancelledError):
                         await cleanup
+                    with suppress(asyncio.CancelledError):
+                        await reconciliation
+                    await costs.close()
                     await flusher
                     await activity.flush(admin_store)
         finally:
@@ -474,17 +482,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         model = values.models[payload.tier]
         try:
-            await request.app.state.database.reserve_translation(
-                user.id, payload.tier, values.user_daily_limit, values.global_daily_limit
-            )
             result = await translate_with_openrouter(
                 request.app.state.http, settings.openrouter_api_key.get_secret_value(),
                 model, payload.source, payload.target, payload.text, values.max_output_tokens,
                 notes_language=payload.notes_language,
+                cost_request=request.app.state.api_costs.request(user.id, payload.tier, values),
             )
         except QuotaExceeded as error:
             raise HTTPException(429, f"{error.scope}_daily_limit", headers={"Retry-After": retry_after_midnight()}) from None
-        except OpenRouterUnavailable:
+        except BudgetExceeded:
+            raise HTTPException(429, "monthly_ai_budget_exceeded") from None
+        except (OpenRouterUnavailable, CostAccountingUnavailable):
             raise HTTPException(503, "translation_unavailable") from None
         except OpenRouterRejected:
             raise HTTPException(502, "translation_invalid_response") from None
@@ -514,9 +522,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             history_id = UUID(payload.request_id) if payload.request_id else None
             recording = False
             try:
-                await database.reserve_translation(
-                    user.id, "assistant", values.user_daily_limit, values.global_daily_limit
-                )
                 if history_id:
                     recording = await persist_assistant_history(database.begin_assistant_request(
                         user.id, history_id, payload.locale, len(payload.sources),
@@ -526,6 +531,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     values.openrouter_model_assistant, payload, values.max_output_tokens,
                     fallback_model=values.openrouter_model_assistant_fallback,
                     lookups=request.app.state.assistant_lookups,
+                    cost_request=request.app.state.api_costs.request(user.id, "assistant", values),
                 )
                 answer = []
                 async with aclosing(stream):
@@ -547,7 +553,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             except QuotaExceeded:
                 request.state.operation_outcome = "limited"
                 yield assistant_line({"type": "error", "code": "limit"})
-            except OpenRouterUnavailable:
+            except BudgetExceeded:
+                request.state.operation_outcome = "limited"
+                yield assistant_line({"type": "error", "code": "budget"})
+            except (OpenRouterUnavailable, CostAccountingUnavailable):
                 request.state.operation_outcome = "error"
                 yield assistant_line({"type": "error", "code": "unavailable"})
             except OpenRouterRejected:

@@ -1,6 +1,6 @@
 import { assistantExamples } from "./home-locales.js";
 
-const delay = { typing: 64, read: 4200, erase: 24, pause: 310 };
+const delay = { typing: 64, read: 4200, pause: 310 };
 
 export function renderAssistantExamples({ node, button, t, locale, onSelect }) {
   const catalog = assistantExamples(locale);
@@ -31,11 +31,14 @@ export function renderAssistantExamples({ node, button, t, locale, onSelect }) {
 
   function advance() {
     if (phase === "pause") return showNext();
-    if (phase === "read") phase = "erase";
-    position += phase === "erase" ? -1 : 1;
+    if (phase === "read") {
+      position = 0;
+      phase = "pause";
+    } else {
+      position += 1;
+      if (position === characters.length) phase = "read";
+    }
     draw();
-    if (position === 0) phase = "pause";
-    if (position === characters.length) phase = "read";
     schedule();
   }
 

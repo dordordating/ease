@@ -4,7 +4,7 @@ export function snappShopCheckoutControl(intent, expected = {}) {
   if (protocol !== "https:" || !["snappshop.ir", "www.snappshop.ir"].includes(host)) return null;
   const path = pathname.replace(/\/+$/u, "");
   const productId = /^\/product\/snp-([1-9]\d{0,11})(?:\/|$)/u.exec(path)?.[1];
-  if (/^#(?:mobile|otp|login)(?:$|[?&])/u.test(hash)) return { login: true };
+  if (path === "/login" || /^#(?:mobile|otp|login|password|forget-[a-z-]+)(?:$|[?&])/u.test(hash)) return { login: true };
 
   const text = value => (value ?? "").replace(/[\u200b-\u200f\u061c\u2066-\u2069]/gu, " ")
     .replace(/ي/gu, "ی").replace(/ك/gu, "ک").replace(/[٠-٩۰-۹]/gu, digit => String(digit.codePointAt(0) & 15))
@@ -12,6 +12,17 @@ export function snappShopCheckoutControl(intent, expected = {}) {
   const visible = element => Boolean(element?.getClientRects().length && getComputedStyle(element).visibility !== "hidden");
   const controls = (root, selector) => [...(root?.querySelectorAll(selector) ?? [])].filter(visible);
   const textOf = element => text(element?.innerText ?? element?.textContent);
+  const loginForm = controls(document, 'input[type="tel"],input[name="mobile"]').some(input => {
+    const form = input.closest('form,[role="dialog"]');
+    return form && /ورود و عضویت|ورود به حساب|ورود یا ثبت نام/u.test(textOf(form));
+  });
+  if (loginForm) return { login: true };
+  if (intent === "session") {
+    if (!/^\/profile(?:\/|$)/u.test(path)) return null;
+    // These visible slots are populated by SnappShop only when an account is present.
+    const account = '[class*="side-menu__profile-container"] p.h6:not(:empty), [class*="bottom-header__info-wrapper"] h6:not(:empty)';
+    return controls(document, account).length ? { signedIn: true } : null;
+  }
   const click = element => {
     if (!visible(element) || element.disabled || element.getAttribute("aria-disabled") === "true") return false;
     element.click();
@@ -61,7 +72,7 @@ export function snappShopCheckoutControl(intent, expected = {}) {
   function cartRows() {
     const cards = controls(document, '[class*="cart-product-card__item"]');
     if (!cards.length) {
-      const empty = controls(document, "h1,h2,h3,p,strong").some(element => /^سبد خرید شما خالی است!?$/u.test(textOf(element)));
+      const empty = controls(document, "h1,h2,h3,p,strong").some(element => /^سبد خرید شما خالی است[!.]?$/u.test(textOf(element)));
       return empty ? [] : null;
     }
     const rows = cards.map(card => {
@@ -101,7 +112,12 @@ export function snappShopCheckoutControl(intent, expected = {}) {
     return { clicked: proceed.length === 1 && click(proceed[0]) };
   }
 
-  if (intent === "select-option" || intent === "more-sellers" || intent === "offer" || intent === "add") {
+  if (intent === "added" && path === "/checkout/cart") {
+    const rows = cartRows();
+    return rows?.some(row => row.matchesOffer && row.quantity === 1) ? { inCart: true } : null;
+  }
+
+  if (intent === "select-option" || intent === "more-sellers" || intent === "offer" || intent === "add" || intent === "added") {
     if (expected.productId !== productId) return null;
     if (intent === "select-option") {
       const radio = document.getElementById(expected.option?.id);
@@ -121,6 +137,10 @@ export function snappShopCheckoutControl(intent, expected = {}) {
     const sellerCard = document.getElementById(`vendor-item-${expected.offerId}`);
     const buyBoxes = selected && expected.defaultOffer ? controls(document, '[class*="buy-box-available__body"]') : [];
     const boxes = [sellerCard, ...buyBoxes].filter(visible);
+    if (intent === "added") {
+      return boxes.some(box => controls(box, '[class*="add-to-cart-button__count"]').some(counter => count(counter) === 1))
+        ? { added: true } : null;
+    }
     const addLabel = /^(افزودن به سبد(?: خرید)?|خرید از این فروشنده)$/u;
     for (const box of boxes) {
       const sale = visiblePrice(box);

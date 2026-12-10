@@ -11,7 +11,7 @@ import {
 import { readShoppingProduct, searchShopping, shoppingPermission, shoppingPermissions } from "./shopping-catalog.js";
 import { prepareDigikalaCart, waitForShopTab } from "./shopping-cart.js";
 import { checkDigikalaOrderStatuses, previewDigikalaInvoice, readDigikalaDeliveryChoices } from "./shopping-checkout-digikala.js";
-import { DigikalaCheckoutError, isDigikalaPage, withDigikalaTab } from "./shopping-digikala-session.js";
+import { DigikalaCheckoutError, isDigikalaPage, readyDigikalaTabId, withDigikalaTab } from "./shopping-digikala-session.js";
 import { canRetryShoppingPurchase, purchaseJobApplies, readShoppingPurchases, shoppingPaymentKey, shoppingPurchasePrefix } from "./shopping-purchase-store.js";
 import { maintainShoppingOrders, nextShoppingOrderWork, shoppingOrdersToCheck } from "./shopping-orders.js";
 import { fillDigikalaCart, shoppingPurchases } from "./shopping-purchases.js";
@@ -59,12 +59,12 @@ function nextCheck(watch, observations, now) {
   return Math.max(watch.startAt ?? 0, next);
 }
 
-async function scheduleAlarm(context, observations, purchaseState, access) {
+async function scheduleAlarm(context, observations, purchaseState, access, hasOrderTab) {
   const now = Date.now();
   const pending = context.enabled ? context.watches.filter(watch => access.has(storeOf(watch)) && active(watch, now)
     && purchaseState.jobs[watch.id]?.status !== "paid") : [];
   const orders = nextShoppingOrderWork(context.watches, { ...purchaseState, owner: context.owner }, now,
-    context.enabled && access.has("digikala"));
+    hasOrderTab && context.enabled && access.has("digikala"));
   const next = Math.min(orders ?? Infinity, ...pending.map(watch => nextCheck(watch, observations, now)));
   if (Number.isFinite(next)) {
     await chrome.alarms.create(alarmName, { when: Math.max(now + 1000, next) });
@@ -110,26 +110,31 @@ function showAlert(watch, quote, locale, alertedAt) {
   });
 }
 
-async function reconcile(force, queueWorkspace, retry, id, ordersOnly) {
+async function reconcile(queueWorkspace, { force, retry, id, manualOrderRefresh }) {
   const context = await currentShopping();
   const [access, observations, initialPurchases] = await Promise.all([
     shoppingAccess(), readObservations(context.key), readShoppingPurchases(context.owner)
   ]);
   const now = Date.now();
   const tracking = access.has("digikala") && context.enabled;
-  const pending = context.enabled && !ordersOnly ? context.watches.filter(watch => access.has(storeOf(watch)) &&
+  const orderTabId = tracking ? await readyDigikalaTabId().catch(() => undefined) : undefined;
+  const hasOrderTab = orderTabId !== undefined;
+  const pending = context.enabled && !manualOrderRefresh ? context.watches.filter(watch => access.has(storeOf(watch)) &&
     (!id || watch.id === id) && initialPurchases.jobs[watch.id]?.status !== "paid" && active(watch, now)
     && (force || watch.startAt === null || watch.startAt <= now)
     && (force || nextCheck(watch, observations, now) <= now + 1000)) : [];
-  const orders = tracking ? shoppingOrdersToCheck(context.watches, initialPurchases, now, ordersOnly || (retry && !id)) : [];
-  const orderWork = nextShoppingOrderWork(context.watches, { ...initialPurchases, owner: context.owner }, now, tracking);
+  const orders = tracking && (hasOrderTab || manualOrderRefresh)
+    ? shoppingOrdersToCheck(context.watches, initialPurchases, now, manualOrderRefresh || (retry && !id)) : [];
+  const orderWork = nextShoppingOrderWork(context.watches, { ...initialPurchases, owner: context.owner }, now, false);
   if (!pending.length && !orders.length && (orderWork === null || orderWork > now)
     && Object.keys(observations).every(id => context.watches.some(watch => watch.id === id))) {
-    await scheduleAlarm(context, observations, initialPurchases, access);
+    await scheduleAlarm(context, observations, initialPurchases, access, hasOrderTab);
     return;
   }
 
-  const [products, orderUpdates] = await Promise.all([checkProducts(pending), checkDigikalaOrderStatuses(orders)]);
+  const [products, orderUpdates] = await Promise.all([
+    checkProducts(pending), checkDigikalaOrderStatuses(orders, { tabId: orderTabId, allowNewTab: manualOrderRefresh })
+  ]);
   return queueWorkspace(async () => {
     const latest = await currentShopping();
     if (latest.owner !== context.owner) return;
@@ -179,7 +184,7 @@ async function reconcile(force, queueWorkspace, retry, id, ordersOnly) {
       changes[purchaseState.key] = { policy, jobs, history };
     }
     if (Object.keys(changes).length) await chrome.storage.local.set(changes);
-    await scheduleAlarm({ ...latest, watches: updated }, next, { ...purchaseState, jobs, history }, allowed);
+    await scheduleAlarm({ ...latest, watches: updated }, next, { ...purchaseState, jobs, history }, allowed, hasOrderTab);
     await Promise.allSettled(notices.map(({ watch, quote }) => showAlert(watch, quote, latest.locale, checkedAt)));
     return { owner: latest.owner, attempts };
   });
@@ -206,8 +211,8 @@ export function registerShoppingHandlers(queueWorkspace, fromWorkspacePage) {
   let notificationListeners = false;
   const cartRequests = new Map();
   const purchases = shoppingPurchases(queueWorkspace, currentShopping, openShopping);
-  const run = (force = false, { retry = false, id, ordersOnly = false } = {}) => {
-    const check = pending.then(() => reconcile(force, queueWorkspace, retry, id, ordersOnly)).then(ready => {
+  const run = (force = false, { retry = false, id, manualOrderRefresh = false } = {}) => {
+    const check = pending.then(() => reconcile(queueWorkspace, { force, retry, id, manualOrderRefresh })).then(ready => {
       if (ready?.attempts.length) void purchases.run(ready.owner, ready.attempts).catch(() => {});
     });
     pending = check.catch(() => {});
@@ -287,7 +292,9 @@ export function registerShoppingHandlers(queueWorkspace, fromWorkspacePage) {
     const { action, id, input, token } = message;
     let result;
     if (action === "connect" || action === "notify") {
-      const permission = action === "connect" ? shoppingPermission(message.store) : shoppingNotificationPermission;
+      const stores = Array.isArray(message.stores) ? message.stores.filter(store => Object.hasOwn(shoppingPermissions, store)) : [];
+      const permission = action === "notify" ? shoppingNotificationPermission : stores.length
+        ? { origins: [...new Set(stores.flatMap(store => shoppingPermission(store).origins))] } : shoppingPermission(message.store);
       result = chrome.permissions.request(permission).then(ok => {
         if (ok) void poll(true);
         return ok ? { ok } : { error: action === "connect" ? "shoppingAccessDenied" : "shoppingNotificationDenied" };
@@ -295,7 +302,7 @@ export function registerShoppingHandlers(queueWorkspace, fromWorkspacePage) {
     } else if (action === "refresh") {
       result = run(true, { retry: true, id }).then(() => ({ ok: true }));
     } else if (action === "refresh-orders") {
-      result = run(false, { ordersOnly: true }).then(() => ({ ok: true }));
+      result = run(false, { manualOrderRefresh: true }).then(() => ({ ok: true }));
     } else if (action === "cart") {
       result = requestCart(id);
     } else if (action === "open-checkout") {
@@ -318,13 +325,17 @@ export function registerShoppingHandlers(queueWorkspace, fromWorkspacePage) {
       result = (async () => {
         if (!(await currentShopping()).enabled) return { error: "shoppingUnavailable" };
         const link = shoppingProductLink(input);
-        const store = link ? storeOf(link) : message.store === "snappshop" ? "snappshop" : "digikala";
-        if (!link && (typeof input !== "string" || !input.trim() || input.length > 140 || /:\/\/|^www\./iu.test(input))) {
+        if (link) {
+          if (!await chrome.permissions.contains(shoppingPermission(storeOf(link)))) return { error: "shoppingConnect" };
+          return { product: await readShoppingProduct(link), variantId: link.variantId };
+        }
+        if (typeof input !== "string" || !input.trim() || input.length > 140 || /:\/\/|^www\./iu.test(input)) {
           return { error: "shoppingInvalidLink" };
         }
-        if (!await chrome.permissions.contains(shoppingPermission(store))) return { error: "shoppingConnect" };
-        if (link) return { product: await readShoppingProduct(link), variantId: link.variantId };
-        return { products: await searchShopping(store, input.trim()) };
+        const access = await shoppingAccess();
+        const stores = Object.hasOwn(shoppingPermissions, message.store) ? [message.store] : Object.keys(shoppingPermissions);
+        const allowed = stores.filter(store => access.has(store));
+        return allowed.length ? searchShopping(allowed, input.trim()) : { error: "shoppingConnect" };
       })();
     } else return;
     result.then(respond, error => respond({ error: lookupError(error) }));
@@ -368,6 +379,9 @@ export function registerShoppingHandlers(queueWorkspace, fromWorkspacePage) {
   });
   chrome.runtime.onInstalled?.addListener(() => { updateMenu(); return recover().then(() => poll(true)); });
   chrome.runtime.onStartup?.addListener(() => { updateMenu(); return recover().then(() => poll(false)); });
+  chrome.tabs.onUpdated?.addListener((_, changes, tab) => {
+    if (changes.status === "complete" && !tab.incognito && isDigikalaPage(tab.url)) return poll(false);
+  });
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== "local") return;
     const armed = Object.entries(changes).some(([key, value]) =>

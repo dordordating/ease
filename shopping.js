@@ -10,7 +10,7 @@ import {
 } from "./shopping-store.js";
 import { createShoppingSellerPicker } from "./shopping-sellers.js";
 import {
-  canRetryShoppingPurchase, isShoppingCreditMode, pendingCreditTotal, shoppingPurchaseStatus, shoppingWatchStatus
+  canRetryShoppingPurchase, isShoppingCreditMode, pendingCreditTotal, shoppingPurchaseStatus, shoppingWatchStatus, snappShopReviewTarget
 } from "./shopping-purchase-store.js";
 import { openPurchaseSettings, purchaseEditor } from "./shopping-purchase-ui.js";
 import { createDatePicker } from "./date-picker.js";
@@ -41,9 +41,7 @@ export function renderShopping(root, options) {
   let assistantDraft;
 
   const form = node("form", "shopping-lookup");
-  const storePicker = node("select", "shopping-store-picker");
-  storePicker.setAttribute("aria-label", t("shoppingSearchStore"));
-  storePicker.append(new Option(t("shoppingDigikala"), "digikala"), new Option(t("shoppingSnappShop"), "snappshop"));
+  const stores = Object.keys(shoppingPermissions);
   const storeOf = product => product?.store ?? "digikala";
   const storeLabel = product => t(storeOf(product) === "snappshop" ? "shoppingSnappShop" : "shoppingDigikala");
   const input = node("input");
@@ -55,13 +53,15 @@ export function renderShopping(root, options) {
   input.setAttribute("aria-label", input.placeholder);
   const find = button(t("shoppingSearch"), "icon-button shopping-find", { symbol: "search", iconOnly: true });
   find.type = "submit";
-  form.append(storePicker, input, find);
+  form.append(input, find);
 
   const connection = node("div", "shopping-connection");
   connection.hidden = true;
   const connect = button(t("shoppingConnect"), "secondary-button", { symbol: "link", onClick: async () => {
+    const missing = missingAccess();
+    if (!missing.length) return;
     connect.disabled = true;
-    const response = await request("connect", { store: storePicker.value });
+    const response = await request("connect", { stores: missing });
     connect.disabled = false;
     if (response?.error) return reportError(response.error);
     await updateAccess();
@@ -87,7 +87,7 @@ export function renderShopping(root, options) {
   const empty = node("div", "shopping-empty");
   empty.append(glyph("shopping", "shopping-store-mark"), node("strong", "", t("shoppingEmpty")));
   const watchView = node("div", "shopping-watch-view");
-  watchView.append(connection, form, activeProduct, feedback, result, list, empty);
+  watchView.append(form, connection, activeProduct, feedback, result, list, empty);
   const historyView = node("section", "shopping-history");
   historyView.id = "shopping-history";
   historyView.hidden = true;
@@ -141,8 +141,27 @@ export function renderShopping(root, options) {
     feedback.textContent = key ? t(key) : "";
   }
 
+  function lookupStores(value, link = shoppingProductLink(value)) {
+    const store = link ? storeOf(link) : assistantDraft?.input === value ? assistantDraft.store : undefined;
+    return store ? [store] : stores;
+  }
+
+  function missingAccess() {
+    const watch = assistantDraft?.watchId && watches.find(item => item.id === assistantDraft.watchId);
+    const value = input.value.trim();
+    const candidates = watch ? [storeOf(watch)] : [...new Set(watches.map(storeOf))];
+    if (!watch && (value || !access.size)) return lookupStores(value).filter(store => !access.has(store));
+    return candidates.filter(store => !access.has(store));
+  }
+
   function updateConnection() {
-    connection.hidden = access.has(storePicker.value);
+    const missing = missingAccess();
+    connection.hidden = !missing.length;
+    if (missing.length) {
+      const label = missing.length === 1 ? t("shoppingConnectStore", { store: storeLabel({ store: missing[0] }) })
+        : t("shoppingConnectStores");
+      connect.replaceChildren(glyph("link"), node("span", "", label));
+    }
     refreshButton.disabled = historyOpen ? !access.has("digikala") : !access.size;
   }
 
@@ -162,20 +181,20 @@ export function renderShopping(root, options) {
     const version = ++lookupVersion;
     const proposal = assistantDraft?.input === value ? assistantDraft : undefined;
     const link = shoppingProductLink(value);
-    const store = link ? storeOf(link) : storePicker.value;
-    storePicker.value = store;
+    const candidates = lookupStores(value, link);
+    const store = candidates.length === 1 ? candidates[0] : undefined;
     updateConnection();
-    const connected = access.has(store);
+    const connected = candidates.some(candidate => access.has(candidate));
+    result.replaceChildren();
     if (!connected) {
       setFeedback("shoppingConnect");
       connect.focus();
       if (!link) return;
     }
-    setFeedback(connected ? "shoppingLoading" : "shoppingConnect");
+    setFeedback("shoppingLoading");
     find.disabled = true;
     form.setAttribute("aria-busy", "true");
-    result.replaceChildren();
-    const response = connected ? await request("lookup", { input: value, store }) : { error: "shoppingConnect" };
+    const response = await request("lookup", { input: value, store });
     if (!live || version !== lookupVersion) return;
     find.disabled = false;
     form.removeAttribute("aria-busy");
@@ -194,38 +213,43 @@ export function renderShopping(root, options) {
         result.append(button(t("shoppingSaveLink"), "secondary-button", {
           symbol: "plus", onClick: () => proposal ? reviewDraft(proposal, undefined, draft) : editWatch(existing, draft, link.variantId)
         }), linkTo(shoppingProductUrl(link), t("shoppingOpenProduct")));
-      } else if (shoppingReadErrors.has(response.error)) {
-        result.append(linkTo(shoppingSearchUrl(value, store), t("shoppingOpenSearch")));
       }
       return;
     }
     const products = response?.products ?? [];
-    if (!products.length) setFeedback("shoppingNoResults");
+    const failures = response?.failures ?? [];
+    if (!products.length && !failures.length) setFeedback("shoppingNoResults");
     for (const product of products) {
       const choice = node("button", "shopping-result");
       choice.type = "button";
+      choice.dataset.store = storeOf(product);
       const copy = node("span", "shopping-result-copy");
-      copy.append(titleOf(product.title, "shopping-product-title"));
-      if (product.price !== null) copy.append(price(product.price));
+      const detail = node("span", "shopping-result-meta");
+      detail.append(node("span", "shopping-store-label", storeLabel(product)));
+      if (product.price !== null) detail.append(price(product.price));
+      copy.append(titleOf(product.title, "shopping-product-title"), detail);
       choice.append(thumb(product.image), copy, glyph("plus"));
       choice.addEventListener("click", () => proposal ? reviewDraft(proposal, undefined, product) : editWatch(undefined, product));
       result.append(choice);
+    }
+    for (const failure of failures) {
+      result.append(linkTo(shoppingSearchUrl(value, failure.store),
+        t("shoppingStoreSearchUnavailable", { store: storeLabel(failure) }), "shopping-search-fallback"));
     }
   }
 
   function fill(value) {
     input.value = value;
-    const link = shoppingProductLink(value);
-    if (link) storePicker.value = storeOf(link);
+    if (assistantDraft?.input !== value) assistantDraft = undefined;
+    clearLookup();
     updateConnection();
-    if (access.has(storePicker.value)) {
+    if (lookupStores(value).some(store => access.has(store))) {
       void lookup(value);
       return;
     }
     updateAccess().then(() => {
       if (!live || input.value !== value) return;
-      if (access.has(storePicker.value)) void lookup(value);
-      else input.focus();
+      void lookup(value);
     }).catch(() => {});
   }
   form.addEventListener("submit", event => {
@@ -239,17 +263,11 @@ export function renderShopping(root, options) {
     form.removeAttribute("aria-busy");
     setFeedback();
   }
-  input.addEventListener("search", () => { if (!input.value) clearLookup(); });
   input.addEventListener("input", () => {
     if (input.value.trim() !== assistantDraft?.input) assistantDraft = undefined;
-    const link = shoppingProductLink(input.value);
-    if (link && storePicker.value !== storeOf(link)) {
-      storePicker.value = storeOf(link);
-      clearLookup();
-      updateConnection();
-    }
+    clearLookup();
+    updateConnection();
   });
-  storePicker.addEventListener("change", () => { clearLookup(); updateConnection(); });
   refreshButton.onclick = async () => {
     refreshButton.disabled = true;
     refreshButton.dataset.busy = "true";
@@ -313,7 +331,6 @@ export function renderShopping(root, options) {
       if (!response?.product) {
         if (response?.error === "shoppingConnect") {
           assistantDraft = proposal;
-          storePicker.value = storeOf(target);
           updateConnection();
           connect.focus();
         }
@@ -586,10 +603,12 @@ export function renderShopping(root, options) {
     const ready = status === "shoppingReady";
     const job = purchases.jobs[watch.id];
     const purchaseStatus = shoppingPurchaseStatus(watch, job, purchases.policy);
+    const target = snappShopReviewTarget(job);
+    const badgeKey = ready && target === "account" && purchaseStatus !== "shoppingPurchaseRearm" ? "shoppingSnappSignInRequired" : status;
     const card = node("li", "shopping-card");
     card.id = `shopping-watch-${watch.id}`;
     card.tabIndex = -1;
-    card.dataset.state = status;
+    card.dataset.state = badgeKey;
     const head = node("div", "shopping-card-heading");
     const labels = node("div", "shopping-card-title");
     const variant = watch.optionLabel || quote?.optionLabel || watch.variantLabel || quote?.variantLabel;
@@ -605,7 +624,7 @@ export function renderShopping(root, options) {
     sellerButton.id = `shopping-seller-${watch.id}`;
     sellerButton.setAttribute("aria-label", sellerName ? `${t("shoppingChooseSeller")} · ${sellerName}` : t("shoppingChooseSeller"));
     labels.append(sellerButton);
-    const badge = node("span", "shopping-status", t(status));
+    const badge = node("span", "shopping-status", t(badgeKey));
     if (status === "shoppingPurchased") badge.prepend(glyph("check"));
     head.append(thumb(quote?.image ?? watch.image), labels, badge);
 
@@ -696,7 +715,9 @@ export function renderShopping(root, options) {
           confirm.id = `shopping-checkout-confirm-${watch.id}`;
           controls.append(confirm);
         }
-        const openLabel = job.status === "awaiting" ? "shoppingPurchaseContinuePayment"
+        const openLabel = target === "account" ? "shoppingSnappOpenSignIn"
+          : target === "product" ? "shoppingOpenProduct"
+          : job.status === "awaiting" ? "shoppingPurchaseContinuePayment"
           : job.status === "paid" ? "shoppingOpenOrder"
             : job.status === "unknown" ? "shoppingPurchaseOpenOrders" : "shoppingPurchaseOpenCheckout";
         const open = button(t(openLabel),
@@ -808,6 +829,7 @@ export function renderShopping(root, options) {
     },
     update(next) {
       ({ watches, observations, purchases } = next);
+      updateConnection();
       if (historyOpen) renderHistory();
       else renderWatches();
     },
@@ -830,7 +852,6 @@ export function renderShopping(root, options) {
     }
     const value = proposal.product ? shoppingProductUrl(proposal.product) : proposal.query;
     if (!value) return reportError("shoppingInvalidLink");
-    if (proposal.store) storePicker.value = proposal.store;
     assistantDraft = { ...proposal, input: value };
     fill(value);
   }

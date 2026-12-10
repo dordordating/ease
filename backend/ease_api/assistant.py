@@ -5,7 +5,8 @@ import json
 import logging
 import re
 from collections.abc import AsyncIterator
-from contextlib import aclosing
+from contextlib import aclosing, nullcontext
+from decimal import Decimal
 from datetime import date
 from typing import Annotated, Literal
 
@@ -14,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError,
 
 from .assistant_lookups import TOOLS, AssistantLookups, LookupCall
 from .assistant_shopping import SHOPPING_GUIDE, ShoppingAction, ShoppingContext
+from .api_costs import CostRequest, ProviderAttempt, observe_error_receipt
 from .openrouter import OPENROUTER_ENDPOINT, OpenRouterRejected, OpenRouterUnavailable
 
 
@@ -327,8 +329,7 @@ async def _provider_lines(response: httpx.Response) -> AsyncIterator[bytes]:
         yield bytes(tail[5:]).strip()
 
 
-async def _completion(client: httpx.AsyncClient, key: str, model: str, payload: AssistantRequest,
-                      max_tokens: int, execution: dict, *, with_lookups: bool):
+def _completion_body(model: str, payload: AssistantRequest, max_tokens: int, *, with_lookups: bool) -> dict:
     body = {
         "model": model, "stream": True, "max_tokens": min(max_tokens, 1600),
         "provider": {"data_collection": "deny", "zdr": True},
@@ -342,6 +343,25 @@ async def _completion(client: httpx.AsyncClient, key: str, model: str, payload: 
         body["temperature"] = 0
     if with_lookups:
         body.update(tools=TOOLS, tool_choice="auto", parallel_tool_calls=False)
+    return body
+
+
+async def _read_receipt_tail(lines: AsyncIterator[bytes], attempt: ProviderAttempt) -> None:
+    try:
+        async with asyncio.timeout(0.5):
+            async for line in lines:
+                if line == b"[DONE]":
+                    return
+                packet = json.loads(line, parse_float=Decimal)
+                if isinstance(packet, dict) and attempt.observe(packet):
+                    return
+    except (ValueError, RecursionError, httpx.RequestError, OpenRouterRejected, TimeoutError):
+        # A missing receipt is resolved separately from a completed answer.
+        pass
+
+
+async def _completion(client: httpx.AsyncClient, key: str, body: dict, execution: dict, *,
+                      with_lookups: bool, attempt: ProviderAttempt | None):
     calls: dict[int, LookupCall] = {}
     try:
         async with asyncio.timeout(43), client.stream(
@@ -349,19 +369,22 @@ async def _completion(client: httpx.AsyncClient, key: str, model: str, payload: 
             headers={"Authorization": f"Bearer {key}", "Accept": "text/event-stream"},
             json=body, timeout=httpx.Timeout(35, connect=5), follow_redirects=False,
         ) as response:
-            if response.status_code in _ACCESS_ERROR_CODES:
-                raise _OpenRouterAccessError("Assistant provider account unavailable")
             if not response.is_success:
+                await observe_error_receipt(response, attempt)
+                if response.status_code in _ACCESS_ERROR_CODES:
+                    raise _OpenRouterAccessError("Assistant provider account unavailable")
                 raise OpenRouterUnavailable("Assistant provider unavailable")
-            async for line in _provider_lines(response):
+            lines = _provider_lines(response)
+            async for line in lines:
                 if line == b"[DONE]":
                     if calls:
                         yield list(calls.values())
                     return
                 try:
-                    packet = json.loads(line)
+                    packet = json.loads(line, parse_float=Decimal)
                     if not isinstance(packet, dict):
                         raise ValueError
+                    received_cost = attempt is not None and attempt.observe(packet)
                     reported_model = packet.get("model")
                     if isinstance(reported_model, str) and re.fullmatch(r"[A-Za-z0-9._/:-]{1,160}", reported_model):
                         execution["model"] = reported_model
@@ -398,6 +421,9 @@ async def _completion(client: httpx.AsyncClient, key: str, model: str, payload: 
                         yield content
                     reason = choice.get("finish_reason")
                     if reason == "stop" or (reason == "tool_calls" and calls):
+                        if attempt is not None and not received_cost:
+                            attempt.cost = None
+                            await _read_receipt_tail(lines, attempt)
                         if calls:
                             yield [calls[index] for index in sorted(calls)]
                         return
@@ -449,9 +475,9 @@ async def _answer_events(pieces: AsyncIterator[str | list[LookupCall]], payload:
     yield {"type": "done", **read_result(buffer if in_metadata else "", payload.sources, payload.task_labels, payload.shopping, payload.prompt)}
 
 
-async def _stream_model(client: httpx.AsyncClient, key: str, model: str, payload: AssistantRequest,
-                        max_tokens: int, execution: dict, *, with_lookups: bool):
-    async with aclosing(_completion(client, key, model, payload, max_tokens, execution, with_lookups=with_lookups)) as pieces:
+async def _stream_model(client: httpx.AsyncClient, key: str, body: dict, payload: AssistantRequest,
+                        execution: dict, *, with_lookups: bool, attempt: ProviderAttempt | None):
+    async with aclosing(_completion(client, key, body, execution, with_lookups=with_lookups, attempt=attempt)) as pieces:
         async for event in _answer_events(pieces, payload):
             yield event
 
@@ -468,6 +494,7 @@ async def stream_assistant(
     client: httpx.AsyncClient, key: str, model: str, payload: AssistantRequest, max_tokens: int, *,
     fallback_model: str | None = None,
     lookups: AssistantLookups | None = None,
+    cost_request: CostRequest | None = None,
 ) -> AsyncIterator[dict]:
     models = [model]
     if fallback_model and fallback_model.casefold() != model.casefold():
@@ -480,24 +507,32 @@ async def stream_assistant(
                 execution = {"guide": _SHOPPING_VERSION if payload.shopping is not None else _GUIDE,
                              "model": candidate, "fallback": index > 0}
                 try:
-                    stream = _stream_model(client, key, candidate, payload, max_tokens, execution, with_lookups=lookups is not None)
-                    async with aclosing(stream) as events:
-                        event = await _first_text(events, PRIMARY_FIRST_TEXT_TIMEOUT if can_fallback else None)
-                        while event["type"] != "lookup":
-                            started = True
-                            if event["type"] == "done":
-                                yield {**event, "execution": execution}
-                                return
-                            yield event
-                            event = await anext(events)
-                    messages = [payload.prompt, *(turn.prompt for turn in payload.history)]
-                    result = await lookups.answer(event["calls"], payload.locale, messages) if lookups else None
-                    if not result:
-                        raise OpenRouterRejected("Assistant provider requested an invalid lookup")
-                    text, category = result
-                    yield {"type": "delta", "text": "\n\n" + text if started else text}
-                    yield {"type": "done", "citations": [], "actions": [], "execution": {**execution, "lookup": category}}
-                    return
+                    body = _completion_body(candidate, payload, max_tokens, with_lookups=lookups is not None)
+                    billing = cost_request.attempt(candidate, body, fallback=index > 0) if cost_request else nullcontext()
+                    async with billing as attempt:
+                        stream = _stream_model(client, key, body, payload, execution,
+                                               with_lookups=lookups is not None, attempt=attempt)
+                        async with aclosing(stream) as events:
+                            event = await _first_text(events, PRIMARY_FIRST_TEXT_TIMEOUT if can_fallback else None)
+                            while event["type"] != "lookup":
+                                started = True
+                                if event["type"] == "done":
+                                    if attempt is not None:
+                                        attempt.outcome = "ok"
+                                    yield {**event, "execution": execution}
+                                    return
+                                yield event
+                                event = await anext(events)
+                        messages = [payload.prompt, *(turn.prompt for turn in payload.history)]
+                        result = await lookups.answer(event["calls"], payload.locale, messages) if lookups else None
+                        if not result:
+                            raise OpenRouterRejected("Assistant provider requested an invalid lookup")
+                        text, category = result
+                        yield {"type": "delta", "text": "\n\n" + text if started else text}
+                        if attempt is not None:
+                            attempt.outcome = "ok"
+                        yield {"type": "done", "citations": [], "actions": [], "execution": {**execution, "lookup": category}}
+                        return
                 except _OpenRouterAccessError:
                     raise
                 except (OpenRouterUnavailable, OpenRouterRejected, TimeoutError):

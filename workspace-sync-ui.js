@@ -6,7 +6,7 @@ function element(tag, className, text) {
 }
 
 export function renderWorkspaceSync(parent, { locale, dateLocale = locale, t, send }) {
-  const box = element("div", "account-details");
+  const box = element("div", "account-details account-sync-status");
   const status = element("p");
   status.setAttribute("role", "status");
   const error = element("p", "account-error-message");

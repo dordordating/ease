@@ -1,9 +1,11 @@
 """Queries for the operator console, kept separate from account data access."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
+from decimal import Decimal
 
 from psycopg.types.json import Jsonb
 
+from .api_costs import month_bounds
 from .db import Database
 
 
@@ -69,8 +71,10 @@ class AdminStore:
         async with self.database.connection() as conn:
             await conn.execute("DELETE FROM ease_admin_sessions WHERE token_digest = %s", (token,))
 
-    async def users(self, query: str, language: str, page: int, size: int) -> dict:
-        today = datetime.now(UTC).date()
+    async def users(self, query: str, language: str, page: int, size: int, sort: str = "active") -> dict:
+        now = datetime.now(UTC)
+        today = now.date()
+        month, _ = month_bounds(now)
         where = """
             WHERE (%(locale)s = '' OR u.locale = %(locale)s)
             AND (%(q)s = '' OR strpos(lower(u.email), lower(%(q)s)) > 0
@@ -83,16 +87,32 @@ class AdminStore:
             count = await (await conn.execute("SELECT count(*) AS total FROM ease_users AS u " + where, filters)).fetchone()
             total = count["total"]
             page = min(page, max(1, (total + size - 1) // size))
-            params = {**filters, "size": size, "offset": (page - 1) * size, "today": today}
+            params = {**filters, "size": size, "offset": (page - 1) * size, "today": today,
+                      "day_start": datetime.combine(today, time.min, UTC), "month": month, "now": now}
+            order = "month_usd DESC, u.last_seen_at DESC, u.id" if sort == "cost" else "u.last_seen_at DESC, u.id"
             rows = await (await conn.execute("""
+                WITH spending AS (
+                    SELECT user_id,
+                        sum(cost_usd) FILTER (WHERE started_at >= %(day_start)s) AS today_usd,
+                        sum(cost_usd) AS month_usd, count(DISTINCT request_id) AS month_requests,
+                        sum(cost_usd) FILTER (WHERE tier <> 'assistant') AS translation_usd,
+                        sum(cost_usd) FILTER (WHERE tier = 'assistant') AS assistant_usd,
+                        count(*) FILTER (WHERE cost_usd IS NULL) AS pending_costs
+                    FROM ease_ai_attempts WHERE started_at >= %(month)s AND started_at <= %(now)s AND user_id IS NOT NULL
+                    GROUP BY user_id
+                )
                 SELECT u.id, u.email, u.name, u.locale, u.extension_version, u.created_at, u.last_sign_in_at,
                     u.last_seen_at, u.email_verified_at IS NOT NULL AS verified_email,
                     COALESCE(d.request_count, 0) AS requests_today,
+                    COALESCE(spending.today_usd, 0) AS today_usd, COALESCE(spending.month_usd, 0) AS month_usd,
+                    COALESCE(spending.month_requests, 0) AS month_requests, COALESCE(spending.pending_costs, 0) AS pending_costs,
+                    COALESCE(spending.translation_usd, 0) AS translation_usd, COALESCE(spending.assistant_usd, 0) AS assistant_usd,
                     EXISTS (SELECT 1 FROM ease_account_workspace_sync AS w WHERE w.user_id = u.id)
                     OR EXISTS (SELECT 1 FROM ease_workspace_sync AS w WHERE w.user_id = u.id) AS has_workspace
                 FROM ease_users AS u
                 LEFT JOIN ease_translation_user_daily AS d ON d.user_id = u.id AND d.day_utc = %(today)s
-            """ + where + " ORDER BY u.last_seen_at DESC, u.id LIMIT %(size)s OFFSET %(offset)s", params)).fetchall()
+                LEFT JOIN spending ON spending.user_id = u.id
+            """ + where + f" ORDER BY {order} LIMIT %(size)s OFFSET %(offset)s", params)).fetchall()
             locales = await (await conn.execute("""
                 SELECT DISTINCT locale FROM ease_users WHERE locale IS NOT NULL ORDER BY locale LIMIT 32
             """)).fetchall()
@@ -133,6 +153,72 @@ class AdminStore:
             if day == today and tier in tiers:
                 tiers[tier] = count
         return {"at": now, "totals": totals, "tiers": tiers, "timeline": list(timeline.values()), "activity": activity}
+
+    async def costs(self, period: str) -> dict:
+        now = datetime.now(UTC)
+        today = now.date()
+        month, month_end = month_bounds(now)
+        first = month.date() if period == "month" else today - timedelta(days=int(period) - 1)
+        first_at = datetime.combine(first, time.min, UTC)
+        async with self.database.connection() as conn:
+            await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            tracking = await (await conn.execute("""
+                SELECT applied_at FROM ease_schema_migrations WHERE version = '009_api_costs.sql'
+            """)).fetchone()
+            daily = await (await conn.execute("""
+                SELECT (started_at AT TIME ZONE 'UTC')::date AS day, tier, COALESCE(served_model, requested_model) AS model,
+                    count(*) AS attempts, count(*) FILTER (WHERE outcome = 'ok') AS successes,
+                    count(*) FILTER (WHERE fallback) AS fallback_attempts, count(*) FILTER (WHERE cost_usd IS NULL) AS pending,
+                    COALESCE(sum(cost_usd), 0) AS usd,
+                    COALESCE(sum(reserved_usd) FILTER (WHERE cost_usd IS NULL), 0) AS reserved_usd,
+                    COALESCE(sum(cost_usd) FILTER (WHERE fallback), 0) AS fallback_usd
+                FROM ease_ai_attempts WHERE started_at >= %s AND started_at <= %s
+                GROUP BY 1, 2, 3
+            """, (min(first_at, month), now))).fetchall()
+            recent = await (await conn.execute("""
+                SELECT started_at, finished_at, tier, COALESCE(served_model, requested_model) AS model,
+                    fallback, outcome, cost_usd, input_tokens, output_tokens, reconcile_after IS NOT NULL AS reconciling
+                FROM ease_ai_attempts WHERE started_at >= %s AND started_at <= %s
+                ORDER BY started_at DESC, id LIMIT 20
+            """, (first_at, now))).fetchall()
+
+        zero = Decimal(0)
+        month_total = {"usd": zero, "reserved_usd": zero, "pending": 0, "attempts": 0}
+        today_usd = zero
+        timeline = {}
+        for offset in range((today - first).days + 1):
+            day = first + timedelta(days=offset)
+            timeline[day] = {"day": day, "translation": zero, "assistant": zero, "pending": 0}
+        models = {}
+        metrics = ("usd", "attempts", "successes", "pending", "fallback_attempts", "fallback_usd")
+        for row in daily:
+            day = row["day"]
+            if day >= month.date():
+                for key in month_total:
+                    month_total[key] += row[key]
+            if day == today:
+                today_usd += row["usd"]
+            if day < first:
+                continue
+            service = "assistant" if row["tier"] == "assistant" else "translation"
+            timeline[day][service] += row["usd"]
+            timeline[day]["pending"] += row["pending"]
+            group = models.setdefault((row["tier"], row["model"]), {
+                "tier": row["tier"], "model": row["model"], **dict.fromkeys(metrics, 0),
+            })
+            for key in metrics:
+                group[key] += row[key]
+
+        since = tracking["applied_at"] if tracking else now
+        elapsed = (now - max(since, month)).total_seconds()
+        projection = None
+        if elapsed >= 3 * 86_400 and month_total["attempts"] > month_total["pending"]:
+            remaining = Decimal(int((month_end - now).total_seconds()))
+            projection = month_total["usd"] * (1 + remaining / Decimal(int(elapsed)))
+        return {"at": now, "tracking_since": since, "month_start": month.date(), "today_usd": today_usd,
+                "month": month_total, "projection_usd": projection, "timeline": list(timeline.values()),
+                "models": sorted(models.values(), key=lambda row: (-row["usd"], -row["attempts"], row["model"])),
+                "recent": recent}
 
     async def record_activity(self, rows: list[tuple]) -> None:
         async with self.database.connection() as conn:

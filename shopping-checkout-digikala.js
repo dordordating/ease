@@ -114,17 +114,17 @@ function orderPlacedAt(value, now) {
   return placed >= Date.UTC(2000, 0, 1) && placed <= now ? placed : null;
 }
 
-export async function checkDigikalaOrderStatuses(orders) {
+export async function checkDigikalaOrderStatuses(orders, { tabId, allowNewTab = false } = {}) {
+  if (!orders.length || (tabId === undefined && !allowNewTab)) return new Map();
   const checkedAt = Date.now();
   const updates = new Map(orders.map(({ id, accountId }) => [id, { accountId, checkedAt }]));
-  if (!orders.length) return updates;
-  await withDigikalaTab(async tabId => {
-    const account = await readDigikalaAccount(tabId);
+  const readOrders = async shopTabId => {
+    const account = await readDigikalaAccount(shopTabId);
     const eligible = orders.filter(order => !order.accountId || order.accountId === account);
     for (let offset = 0; offset < eligible.length; offset += 4) {
       await Promise.all(eligible.slice(offset, offset + 4).map(async ({ id }) => {
         if (!opaqueId(id)) return;
-        const result = await readDigikalaInTab(tabId, "order-status", id).catch(() => null);
+        const result = await readDigikalaInTab(shopTabId, "order-status", id).catch(() => null);
         if (result?.status !== 200 || !result.data) return;
         const { progress, state } = result.data;
         if (!Array.isArray(progress)) return;
@@ -136,7 +136,8 @@ export async function checkDigikalaOrderStatuses(orders) {
           finished: terminal || (progress.length > 0 && progress.every(step => step?.finished)) };
       }));
     }
-  }).catch(() => {});
+  };
+  await (tabId === undefined ? withDigikalaTab(readOrders) : readOrders(tabId)).catch(() => {});
   return updates;
 }
 

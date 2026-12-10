@@ -1,13 +1,11 @@
 import {
-  connectGoogleCalendar, disconnectGoogleCalendar, getGoogleAccount, getGoogleCalendarState, getGoogleProviderIssue,
-  googleAccountStorageKey, googleCalendarStorageKey, googleConfigured, googleProviderErrorKey,
-  signInGoogle, signOutGoogle, syncGoogleCalendar
+  connectGoogleCalendar, disconnectGoogleCalendar, getGoogleCalendarState, getGoogleProviderIssue,
+  googleCalendarStorageKey, googleConfigured, googleProviderErrorKey, syncGoogleCalendar
 } from "./providers.js";
 import {
   appleCalendarStorageKey, connectAppleCalendar, disconnectAppleCalendar, getAppleCalendarState, syncAppleCalendar
 } from "./apple-calendar.js";
 
-export const accountStorageKey = googleAccountStorageKey;
 export const calendarConnectionKeys = [googleCalendarStorageKey, appleCalendarStorageKey];
 
 function element(tag, className, text) {
@@ -70,47 +68,6 @@ function googleDiagnostics(wrap, kind, t) {
     hasCurrentResult = true;
     show(code);
   };
-}
-
-export function renderAccount(parent, t, reportError, { inToolbarPopup = false } = {}) {
-  const { wrap, details } = card(t("account"));
-  wrap.id = "ease-account";
-  parent.append(wrap);
-  const showIssue = googleDiagnostics(wrap, "account", t);
-  const requestFromPage = !inToolbarPopup && document.body.dataset.surface === "panel";
-
-  async function refresh() {
-    const profile = await getGoogleAccount();
-    if (!wrap.isConnected) return;
-    details.replaceChildren();
-    if (profile) {
-      const name = element("strong", "", profile.name || profile.email);
-      name.dir = "auto";
-      details.append(name);
-      if (profile.name && profile.email) {
-        const email = element("p", "", profile.email);
-        email.dir = "auto";
-        details.append(email);
-      }
-    } else {
-      details.append(element("p", "", t(googleConfigured() ? "accountGuest" : "accountSetup")));
-    }
-    details.append(action(t(profile ? "signOut" : "signInGoogle"), async ({ currentTarget }) => {
-      currentTarget.disabled = true;
-      showIssue(null);
-      try {
-        await (profile ? signOutGoogle() : signInGoogle({ requestFromPage }));
-        await refresh();
-      } catch (error) {
-        const fallback = profile ? "googleSignOutFailed" : "accountFailed";
-        showIssue(googleProviderErrorKey(error, fallback));
-        currentTarget.disabled = false;
-      }
-    }, !profile && !googleConfigured()));
-  }
-
-  refresh().catch(() => reportError("accountFailed"));
-  return refresh;
 }
 
 export async function loadConnectedEvents() {

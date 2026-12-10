@@ -32,7 +32,7 @@ export function renderAssistantHistory(options) {
   let visible = false;
   let focusBack = false;
   const unsubscribe = watchAssistantHistory(event => {
-    if (visible && event?.accountId === accountId) refresh();
+    if (visible && event && event.accountId === accountId && event.change !== "dismiss-home") refresh();
   });
 
   function dateLabel(createdAt) {

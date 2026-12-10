@@ -1,15 +1,20 @@
-import { getGoogleAccount, getSilentGoogleProfileToken, googleAccountStorageKey } from "./providers.js";
+import { getSilentGoogleProfileToken, googleCalendarStorageKey } from "./providers.js";
+import {
+  accountStorageKey, activateWorkspaceAccount, emailChallengeKey, emailReauthKey, emailSessionStore, getWorkspaceAccount
+} from "./workspace-accounts.js";
+import { storageKey } from "./workspace-data.js";
 import { validateWorkspaceSyncEnvelope } from "./workspace-sync-crypto.js";
 import { assistantLimits } from "./home-store.js";
 
 export const easeTranslationMessage = "ease-translate-online";
 export const assistantPort = "ease-assistant";
 export const assistantHistoryMessage = "ease-assistant-history-change";
+export const easeEmailAccountMessage = "ease-email-account";
 export const maxOnlineTranslationLength = 4_000;
 export const onlineTranslationErrorCodes = Object.freeze([
   "translatorOnlineSignIn", "translatorOnlineUnavailable", "translatorOnlineLimit", "translatorOnlineBusy",
   "translatorOnlineGoogleConnection", "translatorOnlineGoogleVerification", "translatorOnlineConnection", "translatorOnlineProvider",
-  "translatorOnlineTimeout", "translatorTooLong", "translatorFailed"
+  "translatorOnlineTimeout", "translatorTooLong", "translatorFailed", "aiBudgetReached"
 ]);
 
 const baseUrl = "https://static.115.164.76.144.clients.your-server.de";
@@ -22,6 +27,7 @@ const maxUsageLength = 360;
 const maxExampleLength = 280;
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu;
 const sessionFormat = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/u;
+const refreshFormat = /^[A-Za-z0-9_-]{43}$/u;
 const sessionStorageKey = "easeApiSession";
 const maxResultLength = maxOnlineTranslationLength * 12;
 
@@ -35,7 +41,7 @@ const activeRequests = new Map();
 const activeSyncRequests = new Set();
 const activeAssistantRequests = new Set();
 const assistantErrors = {
-  busy: "assistantBusy", limit: "assistantLimit", unavailable: "assistantUnavailable", interrupted: "assistantInterrupted"
+  busy: "assistantBusy", limit: "assistantLimit", budget: "aiBudgetReached", unavailable: "assistantUnavailable", interrupted: "assistantInterrupted"
 };
 
 class EaseTranslationError extends Error {
@@ -59,7 +65,7 @@ function useSessionStorage(operation) {
 export function registerEaseSessionHandlers() {
   if (watchingAccount) return;
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area !== "local" || !Object.hasOwn(changes, googleAccountStorageKey)) return;
+    if (area !== "local" || !Object.hasOwn(changes, accountStorageKey)) return;
     accountVersion++;
     cachedSession = undefined;
     pendingSession = undefined;
@@ -86,16 +92,18 @@ function validateInput(text, source, target, engine) {
 
 async function accountSnapshot() {
   const version = accountVersion;
-  const account = await getGoogleAccount();
+  const { [accountStorageKey]: account, [emailReauthKey]: reauth } = await chrome.storage.local.get([accountStorageKey, emailReauthKey]);
   if (version !== accountVersion || typeof account?.id !== "string" || !account.id
-    || typeof account.email !== "string" || !account.email) {
+    || typeof account.email !== "string" || !account.email
+    || (account.auth === "email" && (!account.sessionId || account.sessionId === reauth))) {
     throw new EaseTranslationError("translatorOnlineSignIn");
   }
-  return { id: account.id, email: account.email, version };
+  return { id: account.id, email: account.email, version, sessionId: account.sessionId };
 }
 
 function matchesAccount(first, second) {
-  return first?.version === second.version && first.id === second.id && first.email === second.email;
+  return first?.version === second.version && first.id === second.id && first.email === second.email
+    && first.sessionId === second.sessionId;
 }
 
 async function requireAccount(expected) {
@@ -106,7 +114,7 @@ async function apiRequest(path, { method, body, token, signal, milliseconds = 27
   signal?.throwIfAborted();
   const timeout = AbortSignal.timeout(milliseconds);
   const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-    const headers = { Accept: consume ? "application/x-ndjson" : "application/json" };
+  const headers = { Accept: consume ? "application/x-ndjson" : "application/json" };
   if (body !== undefined) headers["Content-Type"] = "application/json";
   if (token) headers.Authorization = `Bearer ${token}`;
   // A long translation can outlast Chrome's worker idle timer. Limit activity to this request.
@@ -137,7 +145,7 @@ async function apiRequest(path, { method, body, token, signal, milliseconds = 27
       });
       requestSignal.throwIfAborted();
     }
-    return { ok: response.ok, status: response.status, data };
+    return { ok: response.ok, status: response.status, data, retryAfter: Number(response.headers.get("Retry-After")) };
   } catch (error) {
     signal?.throwIfAborted();
     if (error instanceof EaseTranslationError) throw error;
@@ -202,14 +210,38 @@ function sessionExpiration(data, email) {
   }
   // Check the server's response fields agree. The backend verifies the actual JWT signature.
   const now = Date.now();
-  if (claims?.iss !== "ease-api" || claims.aud !== "ease-extension" || claims.sub !== data.user.id
+  if (claims?.iss !== "ease-api" || claims.aud !== "ease-extension" || claims.sub !== data.user.id || claims.sid !== data.session_id
     || !Number.isSafeInteger(claims.exp) || claims.exp <= now / 1_000 + 30) {
     throw new EaseTranslationError("translatorOnlineUnavailable");
   }
   return Math.min(claims.exp * 1_000, now + data.expires_in * 1_000) - 30_000;
 }
 
+async function emailClientDetails() {
+  const { [storageKey]: workspace } = await chrome.storage.local.get(storageKey);
+  return { locale: supportedLanguage(workspace?.locale) ?? "en", extension_version: chrome.runtime.getManifest().version };
+}
+
+async function establishEmailSession(account) {
+  const secret = await emailSessionStore("readonly", store => store.get(account.sessionId));
+  await requireAccount(account);
+  const response = typeof secret === "string" && refreshFormat.test(secret)
+    ? await apiPost("/v1/auth/email/refresh", { ...await emailClientDetails(), refresh_token: secret }, { milliseconds: 12_000 })
+    : { status: 401 };
+  await requireAccount(account);
+  if (response.status === 401) {
+    await chrome.storage.local.set({ [emailReauthKey]: account.sessionId });
+    throw new EaseTranslationError("translatorOnlineSignIn");
+  }
+  const { data } = response;
+  if (!response.ok || data?.session_id !== account.sessionId || data.user?.workspace_id !== account.id) {
+    throw new EaseTranslationError("translatorOnlineUnavailable");
+  }
+  return { account, token: data.access_token, expiresAt: sessionExpiration(data, account.email) };
+}
+
 async function establishSession(account) {
+  if (account.sessionId) return establishEmailSession(account);
   let google;
   try {
     google = await getSilentGoogleProfileToken(account.id);
@@ -234,11 +266,21 @@ async function establishSession(account) {
 async function restoreSession(account) {
   const result = await useSessionStorage((storage) => storage.get(sessionStorageKey));
   const saved = result?.[sessionStorageKey];
-  if (saved?.accountId !== account.id || saved.email !== account.email
+  if (saved?.accountId !== account.id || saved.email !== account.email || saved.sessionId !== account.sessionId
     || !Number.isSafeInteger(saved.expiresAt) || saved.expiresAt <= Date.now()
     || typeof saved.token !== "string" || saved.token.length > 8192
     || !sessionFormat.test(saved.token) || saved.token === rejectedSessionToken) return;
   return { account, token: saved.token, expiresAt: saved.expiresAt };
+}
+
+function saveSession(session) {
+  const { account, token, expiresAt } = session;
+  return useSessionStorage(storage => {
+    if (account.version === accountVersion) {
+      return storage.set({ [sessionStorageKey]: { accountId: account.id, email: account.email,
+        ...(account.sessionId ? { sessionId: account.sessionId } : {}), token, expiresAt } });
+    }
+  });
 }
 
 function sessionFor(account) {
@@ -252,15 +294,7 @@ function sessionFor(account) {
     const restored = await restoreSession(account);
     const session = restored ?? await establishSession(account);
     await requireAccount(account);
-    if (!restored) {
-      await useSessionStorage((storage) => {
-        if (accountVersion === account.version) {
-          return storage.set({ [sessionStorageKey]: {
-            accountId: account.id, email: account.email, token: session.token, expiresAt: session.expiresAt
-          } });
-        }
-      });
-    }
+    if (!restored) await saveSession(session);
     if (accountVersion !== account.version) throw new EaseTranslationError("translatorOnlineSignIn");
     cachedSession = session;
     return session;
@@ -269,6 +303,117 @@ function sessionFor(account) {
   });
   pendingSession = pending;
   return pending.promise;
+}
+
+const emailErrors = {
+  email_code_invalid: "emailAuthCodeInvalid",
+  email_code_expired: "emailAuthCodeExpired",
+  email_delivery_unavailable: "emailAuthUnavailable",
+  email_rate_limited: "emailAuthRateLimited",
+  email_account_conflict: "emailAuthConflict"
+};
+
+function emailFailure(response, fallback = "accountFailed") {
+  const detail = response.data?.detail;
+  const code = Object.hasOwn(emailErrors, detail) ? emailErrors[detail] : fallback;
+  return { ok: false, code, ...(response.retryAfter > 0 && response.retryAfter <= 3600
+    ? { retryAt: Date.now() + response.retryAfter * 1_000 } : {}) };
+}
+
+async function sendEmailCode({ email }) {
+  email = typeof email === "string" ? email.trim().toLowerCase() : "";
+  if (!email || email.length > 254) return { ok: false, code: "emailAuthInvalidEmail" };
+  const response = await apiPost("/v1/auth/email/start", { ...await emailClientDetails(), email }, { milliseconds: 24_000 });
+  if (!response.ok) return emailFailure(response, response.status === 422 ? "emailAuthInvalidEmail" : "emailAuthUnavailable");
+  const { data } = response;
+  if (!data || !uuid.test(data.challenge_id) || data.expires_in !== 600 || data.retry_after !== 60) {
+    return { ok: false, code: "emailAuthUnavailable" };
+  }
+  const now = Date.now();
+  const challenge = { id: data.challenge_id, email, expiresAt: now + data.expires_in * 1_000, retryAt: now + data.retry_after * 1_000 };
+  await chrome.storage.session.set({ [emailChallengeKey]: challenge });
+  return { ok: true };
+}
+
+async function forgetEmailSession(sessionId) {
+  if (!sessionId) return;
+  const secret = await emailSessionStore("readonly", store => store.get(sessionId));
+  await emailSessionStore("readwrite", store => store.delete(sessionId));
+  if (typeof secret === "string" && refreshFormat.test(secret)) {
+    await apiPost("/v1/auth/email/logout", { ...await emailClientDetails(), refresh_token: secret }, { milliseconds: 5_000 });
+  }
+}
+
+async function verifyEmailCode({ challengeId, code }, queueWorkspace) {
+  const { [emailChallengeKey]: challenge } = await chrome.storage.session.get(emailChallengeKey);
+  if (!challenge || challenge.id !== challengeId || challenge.expiresAt <= Date.now()) {
+    return { ok: false, code: "emailAuthCodeExpired" };
+  }
+  if (typeof code !== "string" || !/^[0-9]{6}$/u.test(code)) return { ok: false, code: "emailAuthCodeInvalid" };
+  const response = await apiPost("/v1/auth/email/verify", { ...await emailClientDetails(), challenge_id: challengeId, code }, { milliseconds: 12_000 });
+  if (!response.ok) return emailFailure(response);
+  const { data } = response;
+  const id = data?.user?.workspace_id;
+  if (typeof id !== "string" || !id || id.length > 255 || !uuid.test(data.session_id) || !refreshFormat.test(data.refresh_token)) {
+    return { ok: false, code: "accountFailed" };
+  }
+  const expiresAt = sessionExpiration(data, challenge.email);
+  const sessionId = data.session_id;
+  const profile = { id, email: challenge.email, name: typeof data.user.name === "string" ? data.user.name : null,
+    auth: "email", sessionId };
+  const previous = await queueWorkspace(async () => {
+    const previous = await getWorkspaceAccount();
+    await emailSessionStore("readwrite", store => store.put(data.refresh_token, sessionId));
+    try {
+      await activateWorkspaceAccount(profile);
+    } catch (error) {
+      await forgetEmailSession(sessionId).catch(() => {});
+      throw error;
+    }
+    if (previous?.id && previous.id !== id && String(previous.email ?? "").trim().toLowerCase() !== profile.email) {
+      await chrome.storage.local.remove(googleCalendarStorageKey).catch(() => {});
+    }
+    return previous;
+  });
+  const account = await accountSnapshot().catch(() => undefined);
+  if (account?.sessionId === sessionId) await saveSession({ account, token: data.access_token, expiresAt });
+  await chrome.storage.session.remove(emailChallengeKey).catch(() => {});
+  if (previous?.sessionId !== sessionId) await forgetEmailSession(previous?.sessionId).catch(() => {});
+  return { ok: true };
+}
+
+export function registerEmailAccountHandlers(queueWorkspace, fromWorkspacePage) {
+  let busy = false;
+  const actions = {
+    send: sendEmailCode,
+    verify: message => verifyEmailCode(message, queueWorkspace),
+    reset: async () => {
+      await chrome.storage.session.remove(emailChallengeKey);
+      return { ok: true };
+    },
+    "sign-out": async () => {
+      const previous = await queueWorkspace(async () => {
+        const account = await getWorkspaceAccount();
+        await activateWorkspaceAccount(null);
+        await chrome.storage.local.remove(googleCalendarStorageKey).catch(() => {});
+        return account;
+      });
+      await chrome.storage.session.remove(emailChallengeKey).catch(() => {});
+      await forgetEmailSession(previous?.sessionId).catch(() => {});
+      return { ok: true };
+    }
+  };
+  chrome.runtime.onMessage.addListener((message, sender, respond) => {
+    if (message?.type !== easeEmailAccountMessage || !fromWorkspacePage(sender) || !Object.hasOwn(actions, message.action)) return;
+    if (busy) {
+      respond({ ok: false, code: "emailAuthBusy" });
+      return false;
+    }
+    busy = true;
+    actions[message.action](message).then(respond, () => respond({ ok: false, code: "accountFailed" }))
+      .finally(() => { busy = false; });
+    return true;
+  });
 }
 
 function invalidateSession(session) {
@@ -318,7 +463,9 @@ async function requestTranslation(text, { source = "auto", target, engine, signa
     break;
   }
 
-  if (response.status === 429) throw new EaseTranslationError("translatorOnlineLimit");
+  if (response.status === 429) {
+    throw new EaseTranslationError(data?.detail === "monthly_ai_budget_exceeded" ? "aiBudgetReached" : "translatorOnlineLimit");
+  }
   if (response.status === 503 && data?.detail === "translation_busy") throw new EaseTranslationError("translatorOnlineBusy");
   if (response.status === 413 || (response.status === 422 && data?.detail === "invalid_translation_text")) {
     throw new EaseTranslationError("translatorTooLong");

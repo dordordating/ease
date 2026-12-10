@@ -2,13 +2,17 @@
 
 const element = id => document.getElementById(id);
 const number = new Intl.NumberFormat("fa-IR");
+const dollars = new Intl.NumberFormat("fa-IR", { style: "currency", currency: "USD", currencyDisplay: "narrowSymbol" });
+const preciseDollars = new Intl.NumberFormat("fa-IR", {
+  style: "currency", currency: "USD", currencyDisplay: "narrowSymbol", minimumFractionDigits: 2, maximumFractionDigits: 6
+});
 const tehran = { timeZone: "Asia/Tehran" };
 const fullDate = new Intl.DateTimeFormat("fa-IR", { dateStyle: "long", ...tehran });
 const dateTime = new Intl.DateTimeFormat("fa-IR", { dateStyle: "short", timeStyle: "short", ...tehran });
 const shortDate = new Intl.DateTimeFormat("fa-IR", { day: "numeric", month: "short", ...tehran });
 const clock = new Intl.DateTimeFormat("fa-IR", { hour: "2-digit", minute: "2-digit", hourCycle: "h23", ...tehran });
 const languages = new Intl.DisplayNames("fa", { type: "language", fallback: "code" });
-const titles = { overview: "نمای کلی", users: "کاربران", settings: "تنظیمات" };
+const titles = { overview: "نمای کلی", costs: "هزینهٔ API", users: "کاربران", settings: "تنظیمات" };
 const serviceNames = {
   translation: "ترجمهٔ آنلاین", assistant: "دستیار Ease", accounts: "حساب‌ها و ورود",
   sync: "همگام‌سازی", markets: "بازار", mail: "ایمیل"
@@ -43,14 +47,25 @@ const configGroups = [
     fields: [
       ["openrouter_model_assistant", "مدل اصلی"], ["openrouter_model_assistant_fallback", "مدل جایگزین"]
     ]
+  },
+  {
+    title: "بودجهٔ ماهانهٔ هوش مصنوعی",
+    description: "هشدارهای بودجه در ۷۰٪ و ۹۰٪ مصرف، در تب هزینهٔ API نمایش داده می‌شوند.",
+    fields: [
+      ["monthly_ai_budget_cents", "بودجه به دلار", [0, 100000000], "برای غیرفعال کردن بودجه، صفر وارد کنید.", "usd"],
+      ["ai_budget_hard_limit", "توقف درخواست‌های جدید هنگام تکمیل سقف", null,
+        "هزینهٔ ثبت‌شده و مبلغ رزروشدهٔ تلاش‌ها پیش از ارسال هر درخواست بررسی می‌شود.", "toggle"]
+    ]
   }
 ];
-const fields = new Map(configGroups.flatMap(group => group.fields.map(([key, label, range, hint]) => [key, { label, range, hint }])));
+const fields = new Map(configGroups.flatMap(group => group.fields.map(([key, label, range, hint, kind]) => [key, { label, range, hint, kind }])));
 
 let signedIn = false;
 let route = "overview";
 let period = 7;
 let overviewRun = 0;
+let costRun = 0;
+let costPeriod = "month";
 let userRun = 0;
 let currentPage = 1;
 let filterTimer;
@@ -59,6 +74,7 @@ let configuration;
 let saving = false;
 let configConflict = false;
 let configRun = 0;
+let focusBudget = false;
 let loginWait;
 const configInputs = new Map();
 
@@ -71,6 +87,13 @@ function node(tag, className = "", text) {
 
 function formatDate(value, formatter = dateTime) {
   return value ? formatter.format(new Date(value)) : "—";
+}
+
+function usd(value, precise = false) {
+  if (value == null) return "—";
+  const cost = Number(value);
+  if (cost > 0 && cost < 0.000001) return "کمتر از " + preciseDollars.format(0.000001);
+  return (precise || (cost > 0 && cost < 0.01) ? preciseDollars : dollars).format(cost);
 }
 
 function localeName(locale) {
@@ -140,12 +163,14 @@ async function api(path, data) {
 function showSignIn(message = "") {
   signedIn = false;
   overviewRun += 1;
+  costRun += 1;
   userRun += 1;
   configRun += 1;
   clearTimeout(filterTimer);
   clearTimeout(loginWait);
   configuration = undefined;
   configConflict = false;
+  focusBudget = false;
   element("user-details").close();
   element("app").hidden = true;
   element("boot").hidden = true;
@@ -157,6 +182,11 @@ function showSignIn(message = "") {
   element("toggle-password").textContent = "نمایش";
   element("overview-data").hidden = true;
   element("overview-loading").hidden = false;
+  element("cost-data").hidden = true;
+  element("cost-loading").hidden = false;
+  element("cost-models").replaceChildren();
+  element("cost-attempts").replaceChildren();
+  element("user-sort").value = "active";
   element("user-table").hidden = true;
   element("users-body").replaceChildren();
   element("user-search").value = "";
@@ -184,7 +214,9 @@ function showApp() {
 function navigate() {
   if (!signedIn) return;
   const requested = location.hash.slice(1);
-  route = Object.hasOwn(titles, requested) ? requested : "overview";
+  const next = Object.hasOwn(titles, requested) ? requested : "overview";
+  const changed = next !== route;
+  route = next;
   for (const link of document.querySelectorAll("[data-nav]")) {
     const active = link.dataset.nav === route;
     element(link.dataset.nav).hidden = !active;
@@ -193,22 +225,30 @@ function navigate() {
   }
   element("breadcrumb").textContent = titles[route];
   document.title = titles[route] + " · Ease";
+  if (changed) window.scrollTo({ top: 0, behavior: "instant" });
   if (route === "overview") void loadOverview();
+  if (route === "costs") void loadCosts();
   if (route === "users") void loadUsers(currentPage);
   if (route === "settings" && !configuration) void loadConfiguration();
+  if (route === "settings") focusBudgetControl();
 }
 
-function renderChart(timeline) {
-  const peak = Math.max(4, ...timeline.map(row => row.translation + row.assistant));
-  const step = peak <= 20 ? Math.ceil(peak / 4) : Math.ceil(peak / 20) * 5;
+function renderChart(timeline, monetary = false) {
+  const chart = id => element((monetary ? "cost-" : "") + id);
+  const display = monetary ? value => usd(value, true) : value => number.format(value);
+  const peak = Math.max(0, ...timeline.map(row => Number(row.translation) + Number(row.assistant)));
+  const scale = peak ? 10 ** Math.floor(Math.log10(peak / 4)) : 0.25;
+  const step = monetary ? (peak ? Math.ceil(peak / (4 * scale)) * scale : 0.25)
+    : peak <= 20 ? Math.max(1, Math.ceil(peak / 4)) : Math.ceil(peak / 20) * 5;
   const maximum = step * 4;
-  const detail = element("chart-detail");
-  detail.textContent = "مصرف سهمیهٔ ترجمه و دستیار";
-  const bars = element("bars");
+  const detail = chart("chart-detail");
+  detail.textContent = monetary ? "هزینهٔ ثبت‌شده بر اساس روز UTC" : "مصرف سهمیهٔ ترجمه و دستیار";
+  const bars = chart("bars");
   bars.style.setProperty("--columns", timeline.length);
   const items = timeline.map(row => {
     const day = shortDate.format(new Date(row.day + "T12:00:00Z"));
-    const label = day + " · " + number.format(row.translation) + " ترجمه · " + number.format(row.assistant) + " دستیار";
+    const pending = monetary && row.pending ? " · " + number.format(row.pending) + " در انتظار تطبیق" : "";
+    const label = day + " · " + display(row.translation) + " ترجمه · " + display(row.assistant) + " دستیار" + pending;
     const bar = node("button", "bar");
     bar.type = "button";
     bar.setAttribute("aria-label", label);
@@ -217,7 +257,7 @@ function renderChart(timeline) {
     translation.style.height = (row.translation / maximum * 100) + "%";
     const assistant = node("span", "assistant");
     assistant.style.height = (row.assistant / maximum * 100) + "%";
-    if (row.assistant) bar.append(translation, assistant);
+    if (Number(row.assistant)) bar.append(translation, assistant);
     else bar.append(translation);
     const show = () => { detail.textContent = label; };
     bar.addEventListener("focus", show);
@@ -226,12 +266,13 @@ function renderChart(timeline) {
     return bar;
   });
   bars.replaceChildren(...items);
-  const dates = timeline.length === 7 ? [0, 2, 4, 6] : [0, 7, 14, 21, 29];
-  element("chart-dates").replaceChildren(...dates.map(index =>
+  const marks = Math.min(timeline.length, timeline.length <= 7 ? 4 : 5);
+  const dates = Array.from({ length: marks }, (_, index) => Math.round(index * (timeline.length - 1) / Math.max(1, marks - 1)));
+  chart("chart-dates").replaceChildren(...dates.map(index =>
     node("span", "", shortDate.format(new Date(timeline[index].day + "T12:00:00Z")))
   ));
-  element("ticks").replaceChildren(...[4, 3, 2, 1, 0].map(tick => node("span", "", number.format(tick * step))));
-  element("chart-empty").hidden = timeline.some(row => row.translation || row.assistant);
+  chart("ticks").replaceChildren(...[4, 3, 2, 1, 0].map(tick => node("span", "", display(tick * step))));
+  chart("chart-empty").hidden = peak > 0;
 }
 
 function renderServices(activity, integrations, capacity, workspaces, startedAt) {
@@ -322,12 +363,126 @@ async function loadOverview() {
   }
 }
 
+function costModelHeading(row) {
+  const heading = node("th", "cost-model");
+  heading.scope = "row";
+  const model = node("bdi", "model-name", row.model);
+  model.dir = "ltr";
+  const service = row.tier === "assistant" ? tiers.assistant : "ترجمهٔ " + tiers[row.tier];
+  heading.append(model, node("small", "muted", service + (row.fallback ? " · مدل جایگزین" : "")));
+  return heading;
+}
+
+function costCell(label, value, className = "") {
+  const cell = node("td", className, value);
+  cell.dataset.label = label;
+  return cell;
+}
+
+function renderCostModels(data) {
+  const models = data.models.map(row => {
+    const line = node("tr");
+    const confirmed = row.attempts > row.pending;
+    const cost = costCell("هزینهٔ ثبت‌شده", confirmed ? usd(row.usd, true) : "—");
+    if (row.pending) cost.append(node("small", "muted cost-cell-note", number.format(row.pending) + " در انتظار تطبیق"));
+    const fallback = costCell("هزینهٔ مدل جایگزین", row.fallback_attempts && confirmed ? usd(row.fallback_usd, true) : "—");
+    if (row.fallback_attempts) fallback.append(node("small", "muted cost-cell-note", number.format(row.fallback_attempts) + " تلاش"));
+    line.append(costModelHeading(row), costCell("تلاش‌ها", number.format(row.attempts)),
+      costCell("پاسخ موفق", number.format(row.successes)), cost,
+      costCell("هزینهٔ ۱٬۰۰۰ پاسخ موفق", row.successes && confirmed ? usd(Number(row.usd) * 1000 / row.successes, true) : "—"), fallback);
+    return line;
+  });
+  element("cost-models").replaceChildren(...models);
+  element("cost-model-table").hidden = !models.length;
+  element("cost-model-empty").hidden = Boolean(models.length);
+  element("cost-model-caption").textContent = costPeriod === "month" ? "ماه جاری" : number.format(Number(costPeriod)) + " روز اخیر";
+
+  const statuses = { ok: "موفق", error: "خطا", interrupted: "ناتمام", running: "در حال اجرا" };
+  const recent = data.recent.map(row => {
+    const line = node("tr");
+    const cost = row.cost_usd != null ? usd(row.cost_usd, true)
+      : row.reconciling || row.outcome === "running" ? "در انتظار تطبیق" : "نیاز به بررسی";
+    const showTokens = value => value == null ? "—" : number.format(value);
+    line.append(costModelHeading(row), costCell("زمان درخواست", formatDate(row.started_at)),
+      costCell("توکن ورودی", showTokens(row.input_tokens)), costCell("توکن خروجی", showTokens(row.output_tokens)),
+      costCell("هزینه", cost, row.cost_usd == null ? "muted" : ""),
+      costCell("وضعیت درخواست", statuses[row.outcome] || "—"));
+    return line;
+  });
+  element("cost-attempts").replaceChildren(...recent);
+  element("cost-attempt-panel").hidden = !recent.length;
+}
+
+function renderBudget(data) {
+  const budget = data.budget_cents / 100;
+  const paid = Number(data.month.usd);
+  const held = Number(data.month.reserved_usd);
+  const committed = paid + (data.hard_limit ? held : 0);
+  const ratio = budget > 0 ? committed / budget : 0;
+  element("cost-remaining").textContent = budget ? usd(Math.max(0, budget - committed)) : "—";
+  element("cost-budget-caption").textContent = budget ? "از " + usd(budget) + " بودجهٔ ماه" : "بودجه تنظیم نشده است";
+  const section = element("budget-status");
+  section.hidden = !budget;
+  section.dataset.level = ratio >= 0.9 ? "high" : ratio >= 0.7 ? "warning" : "normal";
+  element("budget-progress").value = Math.min(100, ratio * 100);
+  element("budget-percent").textContent = number.format(Math.round(ratio * 100)) + "٪";
+  let message = data.hard_limit ? "توقف در سقف بودجه فعال است." : "هشدار بودجه فعال است.";
+  if (ratio >= 1) message = data.hard_limit ? "سقف بودجه تکمیل شده است. درخواست پولی جدید متوقف می‌شود." : "سقف بودجه تکمیل شده است.";
+  else if (ratio >= 0.7) {
+    const usage = data.hard_limit && held > 0 ? "مصرف و رزرو بودجه" : "مصرف بودجه";
+    message = usage + " به " + (ratio >= 0.9 ? "۹۰٪" : "۷۰٪") + " رسیده است.";
+  }
+  if (data.hard_limit && held > 0) message += " " + usd(held, true) + " در انتظار مشخص شدن هزینهٔ تلاش‌هاست.";
+  const label = element("budget-message");
+  if (label.textContent !== message) label.textContent = message;
+}
+
+function renderCosts(data) {
+  element("cost-today").textContent = usd(data.today_usd, true);
+  element("cost-month").textContent = usd(data.month.usd, true);
+  element("cost-month-caption").textContent = data.month.pending
+    ? number.format(data.month.pending) + " تلاش در انتظار تطبیق" : number.format(data.month.attempts) + " تلاش مدل";
+  element("cost-forecast").textContent = usd(data.projection_usd);
+  element("cost-forecast-caption").textContent = data.projection_usd == null ? "در انتظار دادهٔ کافی" : "برآورد از هزینهٔ ثبت‌شدهٔ ماه";
+  element("cost-coverage").textContent = "ثبت هزینه از " + formatDate(data.tracking_since);
+  renderBudget(data);
+  renderChart(data.timeline, true);
+  renderCostModels(data);
+}
+
+async function loadCosts() {
+  const run = ++costRun;
+  element("cost-refresh").disabled = true;
+  banner("cost-error", "");
+  element("cost-loading").hidden = !element("cost-data").hidden;
+  try {
+    const data = await api("costs?period=" + costPeriod);
+    if (!signedIn || run !== costRun) return;
+    renderCosts(data);
+    element("cost-data").hidden = false;
+    connection("ok");
+  } catch {
+    if (!signedIn || run !== costRun) return;
+    banner("cost-error", "دریافت گزارش هزینه انجام نشد. دوباره تلاش کنید.");
+    connection("offline");
+  } finally {
+    if (run === costRun) {
+      element("cost-loading").hidden = true;
+      element("cost-refresh").disabled = false;
+    }
+  }
+}
+
 function showUser(user, limit) {
   element("detail-title").textContent = user.name && user.name !== user.email ? user.name : "جزئیات کاربر";
   element("detail-email").textContent = user.email;
   const lines = [
     ["زبان رابط", localeName(user.locale)], ["نسخهٔ افزونه", user.extension_version || "ثبت نشده", true],
     ["مصرف امروز", number.format(user.requests_today) + " از " + number.format(limit)],
+    ["هزینهٔ امروز", usd(user.today_usd, true)], ["هزینهٔ ماه جاری", usd(user.month_usd, true)],
+    ["درخواست‌های ثبت‌شدهٔ ماه", number.format(user.month_requests)],
+    ["هزینهٔ ترجمه در ماه", usd(user.translation_usd, true)], ["هزینهٔ دستیار در ماه", usd(user.assistant_usd, true)],
+    ...(user.pending_costs ? [["تلاش در انتظار تطبیق", number.format(user.pending_costs)]] : []),
     ["ایمیل تأییدشده برای ورود", user.verified_email ? "بله" : "ثبت نشده"],
     ["تاریخ ساخت حساب", formatDate(user.created_at)], ["آخرین ورود با کد", formatDate(user.last_sign_in_at)],
     ["آخرین فعالیت", formatDate(user.last_seen_at)], ["دادهٔ همگام‌سازی", user.has_workspace ? "ذخیره شده" : "ثبت نشده"]
@@ -364,7 +519,8 @@ function userRow(user, limit) {
   button.type = "button";
   button.setAttribute("aria-label", "جزئیات حساب " + user.email);
   button.addEventListener("click", () => showUser(user, limit));
-  for (const [cell, label] of [[account, ""], [metadata, "زبان و نسخه"], [quota, "مصرف امروز"],
+  const monthCost = node("strong", "cost-money", usd(user.month_usd, true));
+  for (const [cell, label] of [[account, ""], [metadata, "زبان و نسخه"], [quota, "مصرف امروز"], [monthCost, "هزینهٔ ماه"],
     [timeElement(user.last_seen_at), "آخرین فعالیت"], [button, ""]]) {
     const td = node("td");
     if (label) td.dataset.label = label;
@@ -383,7 +539,7 @@ async function loadUsers(page = 1) {
   element("users-loading").hidden = !element("user-table").hidden;
   for (const id of ["page-prev", "page-next"]) element(id).disabled = true;
   try {
-    const data = await api("users", { query, locale, page });
+    const data = await api("users", { query, locale, page, sort: element("user-sort").value });
     if (!signedIn || run !== userRun) return;
     connection("ok");
     currentPage = data.page;
@@ -417,17 +573,17 @@ function prepareConfiguration() {
     copy.append(node("h2", "", group.title), node("p", "muted", group.description));
     heading.append(copy);
     const list = node("div", "fields");
-    for (const [key, label, range, hint] of group.fields) {
+    for (const [key, label, range, hint, kind] of group.fields) {
       const field = node("div", "field");
       const title = node("label", "", label);
       title.htmlFor = key;
-      const input = node("input", range ? "number-input" : "model");
+      const input = node("input", kind === "toggle" ? "budget-toggle" : range ? "number-input" : "model");
       input.id = key;
       input.dir = "ltr";
-      input.type = "text";
+      input.type = kind === "toggle" ? "checkbox" : "text";
       input.autocomplete = "off";
       input.spellcheck = false;
-      input.inputMode = range ? "numeric" : "text";
+      input.inputMode = kind === "usd" ? "decimal" : range ? "numeric" : "text";
       input.maxLength = range ? 16 : 200;
       input.setAttribute("aria-describedby", "hint-" + key + " error-" + key);
       const hintText = node("small", "", hint);
@@ -436,7 +592,11 @@ function prepareConfiguration() {
       const error = node("small", "field-error");
       error.id = "error-" + key;
       error.hidden = true;
-      field.append(title, input, hintText, error);
+      if (kind === "toggle") {
+        title.className = "toggle-title";
+        title.prepend(input);
+        field.append(title, hintText, error);
+      } else field.append(title, input, hintText, error);
       configInputs.set(key, input);
       list.append(field);
     }
@@ -446,7 +606,19 @@ function prepareConfiguration() {
 }
 
 function fillConfiguration(values) {
-  for (const [key, input] of configInputs) input.value = String(values[key]);
+  for (const [key, input] of configInputs) {
+    const { kind } = fields.get(key);
+    if (kind === "toggle") input.checked = values[key] === true;
+    else input.value = kind === "usd" ? (Number(values[key]) / 100).toFixed(2) : String(values[key]);
+  }
+}
+
+function focusBudgetControl() {
+  if (!focusBudget || !configuration || route !== "settings") return;
+  focusBudget = false;
+  const control = configInputs.get("monthly_ai_budget_cents");
+  control.focus({ preventScroll: true });
+  control.scrollIntoView({ block: "center" });
 }
 
 function localizedDigits(value) {
@@ -467,12 +639,17 @@ function draftConfiguration(showErrors = false) {
   const changes = {};
   let valid = true;
   for (const [key, input] of configInputs) {
-    const { range } = fields.get(key);
+    const { range, kind } = fields.get(key);
     const raw = input.value.trim();
     const text = range ? localizedDigits(raw) : raw;
-    const value = range ? Number(text) : text;
+    let value = range ? Number(text) : text;
     let issue = "";
-    if (range) {
+    if (kind === "toggle") value = input.checked;
+    else if (kind === "usd") {
+      const match = text.replace("٫", ".").match(/^(\d+)(?:\.(\d{1,2}))?$/u);
+      value = match ? Number(match[1]) * 100 + Number((match[2] || "").padEnd(2, "0")) : NaN;
+      if (!Number.isSafeInteger(value) || value > range[1]) issue = "مبلغی از صفر تا یک میلیون دلار با حداکثر دو رقم اعشار وارد کنید.";
+    } else if (range) {
       const [min, max = Number.MAX_SAFE_INTEGER] = range;
       if (!/^[0-9]+$/.test(text) || !Number.isSafeInteger(value) || value < min || value > max) {
         issue = range[1] ? "عددی بین " + number.format(min) + " و " + number.format(max) + " وارد کنید."
@@ -507,8 +684,11 @@ function renderHistory(history) {
     details.append(node("summary", "", number.format(count) + " تغییر · " + formatDate(entry.changed_at)));
     for (const [key, { before, after }] of Object.entries(entry.changes)) {
       const line = node("div", "change-line");
-      const oldValue = node("code", "", typeof before === "number" ? number.format(before) : before);
-      const newValue = node("code", "", typeof after === "number" ? number.format(after) : after);
+      const kind = fields.get(key)?.kind;
+      const describe = value => kind === "usd" ? usd(value / 100) : kind === "toggle" ? (value ? "فعال" : "خاموش")
+        : typeof value === "number" ? number.format(value) : value;
+      const oldValue = node("code", "", describe(before));
+      const newValue = node("code", "", describe(after));
       oldValue.dir = "ltr";
       newValue.dir = "ltr";
       line.append(node("strong", "", fields.get(key)?.label || key), node("span", "", "از"), oldValue,
@@ -530,6 +710,7 @@ function renderConfiguration(result) {
   element("reload-settings").hidden = true;
   renderHistory(result.history);
   updateSaveBar();
+  focusBudgetControl();
 }
 
 async function loadConfiguration() {
@@ -565,7 +746,7 @@ async function saveConfiguration(event) {
   }
   if (!Object.keys(changes).length) return;
   saving = true;
-  for (const input of configInputs.values()) input.readOnly = true;
+  for (const input of configInputs.values()) input.disabled = true;
   updateSaveBar();
   banner("config-error", "");
   try {
@@ -588,7 +769,7 @@ async function saveConfiguration(event) {
     }
   } finally {
     saving = false;
-    for (const input of configInputs.values()) input.readOnly = false;
+    for (const input of configInputs.values()) input.disabled = false;
     updateSaveBar();
   }
 }
@@ -637,6 +818,15 @@ element("logout").addEventListener("click", async ({ currentTarget }) => {
   finally { element("logout").disabled = false; }
 });
 element("refresh").addEventListener("click", loadOverview);
+element("cost-refresh").addEventListener("click", loadCosts);
+element("open-budget").addEventListener("click", () => { focusBudget = true; location.hash = "settings"; });
+for (const button of document.querySelectorAll("[data-cost-period]")) {
+  button.addEventListener("click", () => {
+    costPeriod = button.dataset.costPeriod;
+    for (const option of document.querySelectorAll("[data-cost-period]")) option.setAttribute("aria-pressed", String(option === button));
+    void loadCosts();
+  });
+}
 for (const button of document.querySelectorAll("[data-days]")) {
   button.addEventListener("click", () => {
     period = Number(button.dataset.days);
@@ -654,6 +844,7 @@ element("user-search").addEventListener("input", () => {
   filterTimer = setTimeout(() => { if (signedIn && route === "users") void loadUsers(1); }, 230);
 });
 element("user-language").addEventListener("change", () => { clearTimeout(filterTimer); void loadUsers(1); });
+element("user-sort").addEventListener("change", () => { clearTimeout(filterTimer); void loadUsers(1); });
 element("page-prev").addEventListener("click", () => { if (currentPage > 1) void loadUsers(currentPage - 1); });
 element("page-next").addEventListener("click", () => { void loadUsers(currentPage + 1); });
 element("config-form").addEventListener("input", updateSaveBar);
@@ -668,7 +859,11 @@ element("reset-defaults").addEventListener("click", () => {
 });
 element("reload-settings").addEventListener("click", loadConfiguration);
 window.addEventListener("hashchange", navigate);
-setInterval(() => { if (signedIn && route === "overview" && !document.hidden) void loadOverview(); }, 30_000);
+setInterval(() => {
+  if (!signedIn || document.hidden) return;
+  if (route === "overview") void loadOverview();
+  if (route === "costs") void loadCosts();
+}, 30_000);
 
 prepareConfiguration();
 api("session").then(status => status?.authenticated ? showApp() : showSignIn())
