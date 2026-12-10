@@ -155,7 +155,7 @@ async def verify_google_access_token(
     return _verify_user_info(identity, subject)
 
 
-def issue_session(user_id: UUID, secret: str | bytes, ttl_minutes: int) -> str:
+def issue_session(user_id: UUID, secret: str | bytes, ttl_minutes: int, *, session_id: UUID | None = None) -> str:
     if ttl_minutes <= 0:
         raise ValueError("Session lifetime must be positive")
     now = datetime.now(timezone.utc)
@@ -166,13 +166,14 @@ def issue_session(user_id: UUID, secret: str | bytes, ttl_minutes: int) -> str:
             "sub": str(user_id),
             "iat": now,
             "exp": now + timedelta(minutes=ttl_minutes),
+            **({"sid": str(session_id)} if session_id else {}),
         },
         secret,
         algorithm="HS256",
     )
 
 
-def validate_session(token: str, secret: str | bytes) -> UUID:
+def validate_session(token: str, secret: str | bytes) -> tuple[UUID, UUID | None]:
     try:
         claims = jwt.decode(
             token,
@@ -191,6 +192,9 @@ def validate_session(token: str, secret: str | bytes) -> UUID:
             or claims["exp"] <= claims["iat"]
         ):
             raise ValueError("Invalid Ease session claims")
-        return user_id
+        session_id = UUID(claims["sid"]) if "sid" in claims else None
+        if session_id is not None and str(session_id) != claims["sid"]:
+            raise ValueError("Invalid Ease session ID")
+        return user_id, session_id
     except (jwt.InvalidTokenError, AttributeError, KeyError, TypeError, ValueError):
         raise jwt.InvalidTokenError("Invalid Ease session") from None

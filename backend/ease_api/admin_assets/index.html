@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>مدیریت Ease</title>
+  <link rel="icon" href="/admin/assets/ease.png">
+  <link rel="stylesheet" href="/admin/assets/panel.css">
+  <script defer src="/admin/assets/panel.js"></script>
+</head>
+<body>
+  <svg class="icon-library" aria-hidden="true">
+    <symbol id="i-overview" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
+    <symbol id="i-users" viewBox="0 0 24 24"><circle cx="10" cy="8" r="3.3"/><path d="M3.5 20v-1a4.5 4.5 0 0 1 4.5-4.5h4a4.5 4.5 0 0 1 4.5 4.5v1m1-15a3.3 3.3 0 0 1 0 6.3m1 3.3a4.5 4.5 0 0 1 3 4.4v1"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="9" cy="6" r="2" fill="currentColor"/><circle cx="15" cy="12" r="2" fill="currentColor"/><circle cx="10" cy="18" r="2" fill="currentColor"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 5v5h-5m5 0a8 8 0 0 0-13.6-4.3M4 19v-5h5m-5 0a8 8 0 0 0 13.6 4.3"/></symbol>
+    <symbol id="i-logout" viewBox="0 0 24 24"><path d="M11 4H5v16h6m-2-8h12m-4-4 4 4-4 4"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M20 12H4m6-6-6 6 6 6"/></symbol>
+    <symbol id="i-language" viewBox="0 0 24 24"><path d="M3 6h12m-6-3v3m4 0c-.5 6-4 9-9 12m2-8c1 3 3 5 6 6m2 4 4-9 4 9m-6-3h4"/></symbol>
+    <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 2c1.3 6.1 3.9 8.7 10 10-6.1 1.3-8.7 3.9-10 10-1.3-6.1-3.9-8.7-10-10 6.1-1.3 8.7-3.9 10-10Z"/></symbol>
+    <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 4v16h16M8 15v-4m4 4V7m4 8v-6m4 6V5"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></symbol>
+  </svg>
+
+  <div id="boot" class="boot" role="status">در حال اتصال به Ease…</div>
+  <main id="sign-in" class="sign-in" hidden>
+    <div class="login-card">
+      <img class="login-logo" src="/admin/assets/ease.png" alt="" width="56" height="56">
+      <h1>ورود به مدیریت Ease</h1>
+      <p class="muted">برای مشاهدهٔ آمار و مدیریت تنظیمات سرور وارد شوید.</p>
+      <form id="login-form">
+        <label for="password">گذرواژهٔ مدیر</label>
+        <div class="password-field">
+          <input id="password" dir="ltr" type="password" autocomplete="current-password" maxlength="256" required>
+          <button type="button" class="text-button" id="toggle-password" aria-controls="password" aria-pressed="false">نمایش</button>
+        </div>
+        <p id="login-error" class="error" role="alert" hidden></p>
+        <button id="login-submit" class="button primary wide" type="submit"><svg class="icon"><use href="#i-lock"/></svg>ورود به پنل</button>
+      </form>
+    </div>
+  </main>
+
+  <div class="app" id="app" hidden>
+    <aside class="sidebar">
+      <a class="brand" href="#overview" aria-label="مدیریت Ease، نمای کلی">
+        <img src="/admin/assets/ease.png" alt="" width="41" height="41">
+        <div><strong dir="ltr">Ease</strong><span>پنل مدیریت</span></div>
+      </a>
+      <nav class="navigation" aria-label="بخش‌های پنل">
+        <a href="#overview" data-nav="overview" aria-current="page"><svg class="icon"><use href="#i-overview"/></svg><span>نمای کلی</span></a>
+        <a href="#users" data-nav="users"><svg class="icon"><use href="#i-users"/></svg><span>کاربران</span></a>
+        <a href="#settings" data-nav="settings"><svg class="icon"><use href="#i-settings"/></svg><span>تنظیمات</span></a>
+      </nav>
+      <div class="sidebar-footer">
+        <div id="connection" class="connection"><i aria-hidden="true"></i><span>در حال بررسی اتصال</span></div>
+        <button id="logout" type="button" class="sign-out"><svg class="icon"><use href="#i-logout"/></svg>خروج</button>
+      </div>
+    </aside>
+
+    <main class="content" id="content">
+      <header class="topbar">
+        <div class="topbar-path"><span>مدیریت Ease</span><span class="separator" aria-hidden="true">/</span><strong id="breadcrumb">نمای کلی</strong></div>
+        <div class="topbar-info"><time id="today" class="today"></time><span class="operator"><span class="operator-icon" aria-hidden="true">م</span>مدیر</span></div>
+      </header>
+      <div id="toast" class="toast" role="status" hidden></div>
+
+      <section id="overview" class="page" aria-labelledby="overview-title">
+        <div class="page-header">
+          <div><h1 id="overview-title">نمای کلی</h1><p>مصرف امروز و وضعیت سرویس‌های Ease</p></div>
+          <div class="header-actions">
+            <p id="updated-at" class="update-time" aria-live="polite"></p>
+            <button type="button" id="refresh" class="button secondary"><svg class="icon"><use href="#i-refresh"/></svg>به‌روزرسانی</button>
+          </div>
+        </div>
+        <p id="overview-error" class="error panel-error" role="alert" hidden></p>
+        <div id="overview-loading" class="loading" role="status">در حال دریافت آمار…</div>
+        <div id="overview-data" hidden>
+          <div class="metrics">
+            <article class="metric usage-metric">
+              <div class="metric-label"><span>درخواست‌های امروز</span><span class="metric-icon purple"><svg class="icon"><use href="#i-chart"/></svg></span></div>
+              <div class="metric-number"><strong id="requests-today"></strong><small id="global-limit"></small></div>
+              <progress id="quota-progress" max="1" value="0" aria-label="مصرف سهمیهٔ روزانهٔ سرور"></progress>
+              <p class="metric-hint" id="remaining"></p>
+            </article>
+            <article class="metric">
+              <div class="metric-label"><span>ترجمهٔ آنلاین</span><span class="metric-icon blue"><svg class="icon"><use href="#i-language"/></svg></span></div>
+              <div class="metric-number"><strong id="translations-today"></strong></div>
+              <p class="metric-hint">ترجمه‌های ثبت‌شدهٔ امروز</p>
+            </article>
+            <article class="metric">
+              <div class="metric-label"><span>دستیار Ease</span><span class="metric-icon green"><svg class="icon"><use href="#i-spark"/></svg></span></div>
+              <div class="metric-number"><strong id="assistant-today"></strong></div>
+              <p class="metric-hint">درخواست‌های ثبت‌شدهٔ امروز</p>
+            </article>
+            <article class="metric">
+              <div class="metric-label"><span>حساب‌های Ease</span><span class="metric-icon amber"><svg class="icon"><use href="#i-users"/></svg></span></div>
+              <div class="metric-number"><strong id="users-total"></strong></div>
+              <p class="metric-hint" id="users-active"></p>
+            </article>
+          </div>
+
+          <div class="summary-grid">
+            <section class="panel activity">
+              <div class="panel-head">
+                <div><h2>روند درخواست‌ها</h2><p class="muted" id="chart-detail" aria-live="polite">مصرف سهمیهٔ ترجمه و دستیار</p></div>
+                <div class="segmented" role="group" aria-label="بازهٔ نمودار">
+                  <button type="button" data-days="7" aria-pressed="true">۷ روز</button>
+                  <button type="button" data-days="30" aria-pressed="false">۳۰ روز</button>
+                </div>
+              </div>
+              <div id="plot" class="plot">
+                <div id="ticks" class="ticks" aria-hidden="true"></div>
+                <div class="chart-main">
+                  <div id="bars" class="bars" aria-label="تعداد درخواست‌ها به تفکیک روز"></div>
+                  <div id="chart-dates" class="chart-dates" aria-hidden="true"></div>
+                  <p id="chart-empty" class="chart-empty" hidden>درخواستی در این بازه ثبت نشده است.</p>
+                </div>
+              </div>
+              <div class="legend"><span><i class="swatch translations"></i>ترجمهٔ آنلاین</span><span><i class="swatch assistant"></i>دستیار Ease</span></div>
+            </section>
+
+            <section class="panel breakdown">
+              <div class="panel-head"><div><h2>مصرف امروز</h2><p class="muted">به تفکیک نوع درخواست</p></div></div>
+              <div id="tier-summary" class="tier-summary"></div>
+              <div class="quota-info">
+                <div><span>سهمیهٔ هر حساب</span><strong id="user-limit"></strong></div>
+                <div><span>بازنشانی سهمیه</span><strong>۰۳:۳۰ تهران</strong></div>
+              </div>
+            </section>
+          </div>
+
+          <section class="panel services">
+            <div class="panel-head"><div><h2>وضعیت سرویس‌ها</h2><p class="muted">فعالیت ثبت‌شده در ۲۴ ساعت اخیر</p></div><span class="badge good">پایگاه داده در دسترس</span></div>
+            <div class="table-wrap">
+              <table class="service-table">
+                <thead><tr><th scope="col">سرویس</th><th scope="col">درخواست</th><th scope="col">خطای سرویس</th><th scope="col">محدود یا مشغول</th><th scope="col">میانگین زمان</th><th scope="col">آخرین درخواست</th></tr></thead>
+                <tbody id="services-body"></tbody>
+              </table>
+            </div>
+            <div id="integration-list" class="integration-list" aria-label="تنظیمات اتصال سرویس‌ها"></div>
+          </section>
+        </div>
+      </section>
+
+      <section id="users" class="page" aria-labelledby="users-title" hidden>
+        <div class="page-header">
+          <div><h1 id="users-title">کاربران</h1><p>حساب‌ها، نسخهٔ افزونه و مصرف سهمیه</p></div>
+        </div>
+        <section class="panel directory" aria-labelledby="directory-title">
+          <div class="panel-head user-toolbar">
+            <div><h2 id="directory-title">فهرست کاربران</h2><p id="user-count" class="muted" aria-live="polite"></p></div>
+            <form id="user-filters" class="user-filters">
+              <label class="search-box"><svg class="icon"><use href="#i-search"/></svg><input id="user-search" type="search" dir="auto" maxlength="100" placeholder="نام، ایمیل یا نسخه" aria-label="جست‌وجو در کاربران" autocomplete="off"></label>
+              <select id="user-language" aria-label="فیلتر زبان"><option value="">همهٔ زبان‌ها</option></select>
+            </form>
+          </div>
+          <p id="users-error" class="error panel-error" role="alert" hidden></p>
+          <div id="users-loading" class="loading" role="status">در حال دریافت کاربران…</div>
+          <div class="table-wrap" id="user-table" hidden>
+            <table class="directory-table">
+              <thead><tr><th scope="col">حساب</th><th scope="col">زبان و نسخه</th><th scope="col">مصرف امروز</th><th scope="col">آخرین فعالیت</th><th scope="col"><span class="visually-hidden">جزئیات</span></th></tr></thead>
+              <tbody id="users-body"></tbody>
+            </table>
+          </div>
+          <p id="no-users" class="empty" hidden></p>
+          <div class="pagination" id="pagination" hidden>
+            <span id="page-label" aria-live="polite"></span>
+            <div class="pager-buttons">
+              <button id="page-prev" type="button" class="button secondary">قبلی</button>
+              <button id="page-next" type="button" class="button secondary">بعدی</button>
+            </div>
+          </div>
+        </section>
+      </section>
+
+      <section id="settings" class="page" aria-labelledby="settings-title" hidden>
+        <div class="page-header">
+          <div><h1 id="settings-title">تنظیمات</h1><p>سهمیه، ظرفیت پردازش و مدل‌های فعال</p></div>
+          <button type="button" id="reset-defaults" class="button secondary" disabled>پیش‌فرض‌های سرور</button>
+        </div>
+        <p id="config-error" class="error panel-error" role="alert" hidden></p>
+        <div id="config-loading" class="loading" role="status">در حال دریافت تنظیمات…</div>
+        <button type="button" id="reload-settings" class="button secondary" hidden>دریافت تنظیمات فعلی</button>
+        <form id="config-form" novalidate hidden>
+          <div id="config-groups" class="config-groups"></div>
+          <div class="save-bar">
+            <p id="save-state" class="muted" aria-live="polite"></p>
+            <div class="header-actions"><button type="button" id="discard" class="button secondary" disabled>لغو تغییرات</button><button type="submit" id="save" class="button primary" disabled>ذخیرهٔ تنظیمات</button></div>
+          </div>
+        </form>
+        <section class="panel config-history" id="config-history" hidden>
+          <div class="panel-head"><h2>تاریخچهٔ تغییرات</h2></div>
+          <div id="history-rows"></div>
+        </section>
+      </section>
+    </main>
+  </div>
+
+  <dialog id="user-details" class="detail-dialog" aria-labelledby="detail-title">
+    <div class="detail-head"><div><h2 id="detail-title">جزئیات کاربر</h2><p id="detail-email" dir="ltr" class="muted"></p></div>
+      <form method="dialog"><button class="button icon-button" aria-label="بستن"><svg class="icon"><use href="#i-close"/></svg></button></form>
+    </div>
+    <dl id="detail-fields" class="detail-fields"></dl>
+  </dialog>
+</body>
+</html>

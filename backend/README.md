@@ -1,6 +1,6 @@
 # Ease API
 
-Ease API uses FastAPI and PostgreSQL. It checks Google credentials, keeps one account per Google identity, and gives signed-in users access to three OpenRouter translation tiers. The Chrome extension calls the deployed API from its service worker when the user chooses an online engine in Translator. Its **Precision** label maps to the `premium` API tier.
+Ease API uses FastAPI and PostgreSQL. It verifies email ownership to create an account or start a session, and gives signed-in users access to three OpenRouter translation tiers. The extension calls the deployed API from its service worker when the user chooses an online engine. **Precision** maps to the `premium` API tier.
 
 ## Deploy on Coolify
 
@@ -13,7 +13,7 @@ Ease API uses FastAPI and PostgreSQL. It checks Google credentials, keeps one ac
    | `SESSION_SECRET` | A separate generated secret of at least 32 characters. |
    | `WORKSPACE_SYNC_SECRET` | A dedicated generated secret of at least 32 characters. Keep it with the database backup so restored workspaces can be opened. Local deployments fall back to `SESSION_SECRET`. |
    | `OPENROUTER_API_KEY` | An OpenRouter key dedicated to Ease. Set an initial credit limit on the key in OpenRouter. |
-   | `GOOGLE_CLIENT_IDS` | The public Chrome extension OAuth client ID from `manifest.json`. For multiple registered builds, use a comma-separated list. |
+   | `GOOGLE_CLIENT_IDS` | Optional compatibility for clients that already signed in with Google. Use the public OAuth client ID from `manifest.json` or a comma-separated list of registered IDs. |
    | `CORS_ORIGINS` | Optional until the extension is connected. Use `chrome-extension://` followed by the stable ID shown under `chrome://extensions`. For multiple builds, list each full origin separated by a comma. |
 
 3. Point an API subdomain to the Coolify server. In the resource, assign that HTTPS domain to the `api` service on container port `8000`, for example `https://api.example.com:8000` in Coolify's domain field. Keep `db` on the private Compose network.
@@ -21,12 +21,58 @@ Ease API uses FastAPI and PostgreSQL. It checks Google credentials, keeps one ac
 
 The initial limits are **0.5 vCPU and 512 MiB per container** for both the API and PostgreSQL. The API starts with one worker. The Docker Compose file sets the resource limits for the installation.
 
+## Management console
+
+The operator console is served at **`/admin`** on the Ease API host. The overview shows the shared AI quota, daily usage by tier, registered accounts, and recent activity by service. The users view supports search by name, email or extension version, language filtering, and account details. Version and language appear when a device has reported them.
+
+Set the origin and one password option on the API service in Coolify to enable the panel.
+
+| Variable | Value |
+| --- | --- |
+| `ADMIN_ORIGIN` | Exact API HTTPS origin, for example `https://api.example.com`. Use a loopback HTTP origin only for a local development instance. |
+| `ADMIN_PASSWORD` | A dedicated administrator password of 16 to 256 characters, saved as a runtime secret. Enter this password in the sign-in form. |
+| `ADMIN_PASSWORD_HASH` | Optional hash of the administrator password. If this variable is configured, the server uses it to check the entered password. |
+
+```sh
+docker compose run --rm --no-deps api python -m ease_api.admin_auth
+```
+
+Run the command above if you choose the hash option. It prompts for the password without echoing it. Redeploy the API and enter your password at the configured origin's `/admin` route. The administrator session expires after eight hours. Changing the configured credential invalidates older sessions.
+
+The settings view applies changes to daily quotas, simultaneous AI requests, maximum input and output lengths, and model IDs. PostgreSQL keeps the overrides and their revision history. **Server defaults** stages the environment defaults for review before saving. In-progress requests finish using their current configuration. The next requests pick up the saved values. The user-facing translation input in the current extension accepts up to 4,000 characters.
+
+The chart uses the existing quota counters, including requests reserved before a provider failure. Service activity records counts, response durations, and outcomes in hourly groups for 32 days. New activity is written about every 30 seconds. The console displays integration configuration separately from observed traffic. Credentials stay in the API environment, and these metrics contain no prompt, email, or workspace content.
+
+## Configure account verification emails
+
+In **Ease API → Environment Variables** in Coolify, configure a transactional SMTP sender with a verified address. Store the SMTP credentials as runtime secrets in Coolify. Allow outbound TCP to the selected SMTP port and redeploy the API. Confirm delivery by signing in from the extension with a test address.
+
+| Variable | Value |
+| --- | --- |
+| `AUTH_SMTP_HOST` | SMTP hostname supplied by the email provider |
+| `AUTH_SMTP_FROM` | Verified sender address for Ease |
+| `AUTH_SMTP_PORT` | `587` for STARTTLS, or `465` for implicit TLS |
+| `AUTH_SMTP_SECURITY` | `starttls` or `ssl` to match the port |
+| `AUTH_SMTP_USER`, `AUTH_SMTP_PASSWORD` | Provider-issued SMTP username and password. Leave both empty if using an authenticated network relay. |
+
+Codes expire after 10 minutes and allow up to five guesses. The API enforces a one-minute resend delay and hourly delivery limits. Codes are stored as keyed digests and challenge records expire from the database after one day. The browser keeps a device credential for up to 30 days and uses it to renew the 30-minute Ease access session. Signing out revokes the device session when the server is reachable.
+
+The first successful verification creates an account or links to an existing account with the same verified email address. A unique match keeps the previous account ID, quota records, and workspace. An ambiguous legacy email needs manual recovery. Keep the existing database volume and workspace secret on upgrade.
+
+The private PostgreSQL view `ease_user_directory` lists registered accounts with email, name when available, interface language, extension version, creation date, email verification, last sign-in, and latest activity. The language and version update at email verification and session renewal. Earlier accounts get these fields when they verify their email.
+
+```sql
+SELECT email, locale, extension_version, email_verified_at, last_sign_in_at, last_seen_at
+FROM ease_user_directory
+ORDER BY last_seen_at DESC;
+```
+
 ## Configure email connections
 
 Mail connects separately from the Ease account. The extension fetches inbox headers directly from Google's Gmail API or Microsoft Graph. The broker handles OAuth code exchange and token renewal and does not store provider credentials or messages in PostgreSQL. Each provider is enabled independently when its credentials and the shared settings are supplied.
 
 1. Set `MAIL_OAUTH_ORIGIN` to your public HTTPS API origin without a trailing slash and `MAIL_EXTENSION_IDS` to the comma-separated extension IDs shown on `chrome://extensions`. For a production OAuth consent screen, use a domain you control.
-2. For Gmail, enable the Gmail API in Google Cloud. Create an OAuth client of type **Web application** and add `<MAIL_OAUTH_ORIGIN>/v1/mail/oauth/gmail/callback` as an authorized redirect URI. Configure `https://www.googleapis.com/auth/gmail.readonly` and `https://www.googleapis.com/auth/gmail.send` and add test accounts if the consent screen is in testing. Set `MAIL_GOOGLE_CLIENT_ID` and `MAIL_GOOGLE_CLIENT_SECRET` in Coolify. The Chrome-extension OAuth client used for Ease login is separate.
+2. For Gmail, enable the Gmail API in Google Cloud. Create an OAuth client of type **Web application** and add `<MAIL_OAUTH_ORIGIN>/v1/mail/oauth/gmail/callback` as an authorized redirect URI. Configure `https://www.googleapis.com/auth/gmail.readonly` and `https://www.googleapis.com/auth/gmail.send` and add test accounts if the consent screen is in testing. Set `MAIL_GOOGLE_CLIENT_ID` and `MAIL_GOOGLE_CLIENT_SECRET` in Coolify.
 3. For Outlook, register a Microsoft Entra application that supports work/school and personal Microsoft accounts. Add a **Web** redirect URI of `<MAIL_OAUTH_ORIGIN>/v1/mail/oauth/outlook/callback`. Grant delegated Microsoft Graph `Mail.Read`, `Mail.Send` and `User.Read` permissions. The OAuth flow requests `offline_access` to refresh the inbox after the browser restarts. Set `MAIL_MICROSOFT_CLIENT_ID` and `MAIL_MICROSOFT_CLIENT_SECRET` in Coolify, using the secret value.
 4. Redeploy and check `/v1/mail/config?extension=<extension-id>`. A configured provider returns `true` for an allowed extension ID. Verify consent and fetching in Chrome. OAuth callback queries contain short-lived authorization codes, so configure any upstream access logging to omit the query for both callback paths. Uvicorn omits these requests from its access log.
 
@@ -52,7 +98,7 @@ IMAP pagination uses the previous page’s UID and mailbox validity. `/v1/mail/i
 
 Change the tier models and limits through the backend environment, then redeploy. The defaults are 30 requests per user per day, 200 total per day, 4,000 input characters, and 3,000 output tokens. A valid request reserves quota before the provider call and counts even if the provider fails. The daily counters reset at midnight UTC.
 
-PostgreSQL stores the user's Google subject, email, display name, account timestamps, and daily aggregate request counts. Translation text and results are sent to or received from OpenRouter in memory. The API keeps both the Google access token and the OpenRouter key out of the account database.
+PostgreSQL stores account metadata and daily aggregate request counts. Translation text and results are processed in memory. The OpenRouter key stays in the server configuration.
 
 ## Markets data
 
@@ -67,7 +113,11 @@ Ease derives FX crosses from daily EUR reference rates. CoinGecko quotes are bat
 | Method and path | Request and result |
 | --- | --- |
 | `GET /healthz` | Public database readiness result. |
-| `POST /v1/auth/google` | Send `{"access_token":"<Google access token>"}` with `Content-Type: application/json`. Ease verifies the token and returns `access_token`, `token_type`, `expires_in`, and `user`. This step registers a new user or refreshes an existing profile. |
+| `POST /v1/auth/email/start` | Send `email`, `locale`, and `extension_version`. Returns a `challenge_id`, `expires_in`, and `retry_after` in seconds. A `429` response includes `Retry-After`. |
+| `POST /v1/auth/email/verify` | Send `challenge_id`, the six-digit `code` as text, `locale`, and `extension_version`. Returns the verified user, a device refresh token, and the short-lived access token. |
+| `POST /v1/auth/email/refresh` | Send `refresh_token`, `locale`, and `extension_version` to renew the Ease access token. |
+| `POST /v1/auth/email/logout` | Send `refresh_token`, `locale`, and `extension_version` to revoke the device session. |
+| `POST /v1/auth/google` | Compatibility for Google-authenticated clients. Send `access_token` when `GOOGLE_CLIENT_IDS` is configured. |
 | `GET /v1/me` | Send the Ease access token in the `Authorization: Bearer` header to read the current account. |
 | `GET /v1/translation-tiers` | Send the Ease access token to get the tier IDs and active models. |
 | `POST /v1/translate` | Send the Ease access token and `{"text":"Hello, {name}","source":"en","target":"fa","tier":"standard"}` as JSON. The response contains `text`, `tier`, and `model`. `source` defaults to `auto` and `tier` defaults to `standard`. |
@@ -105,7 +155,7 @@ LIMIT 20;
 
 Previous passphrase snapshots are available through `GET /v1/workspace-sync` for migration. A device with the previous key or a verified local copy transfers it to the new account sync on first use. The first v2 write checks the previous snapshot’s revision and retains that backup. Once v2 exists for an account, v1 writes return `409`. Update each device to the current extension release.
 
-Use a Google access token with the `openid`, `email`, and `profile` scopes to start a session. The Ease token expires after 30 minutes by default. For `429` responses, the `Retry-After` header gives the seconds until the quota resets.
+Start a session by verifying an email address. For a `429` response during translation, `Retry-After` gives the seconds until the quota resets.
 
 ## Run locally
 

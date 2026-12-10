@@ -21,17 +21,22 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from .admin import ADMIN_HEADERS, admin_router
+from .admin_store import AdminStore
 from .assistant import AssistantHistoryChange, AssistantRequest, assistant_line, assistant_validation_fields, stream_assistant
 from .assistant_lookups import AssistantLookups
 from .auth import GoogleAuthUnavailable, InvalidGoogleCredential, issue_session, validate_session, verify_google_access_token
-from .db import MAX_WORKSPACE_SYNC_REVISION, Database, QuotaExceeded, User
+from .db import MAX_WORKSPACE_SYNC_REVISION, Database, EmailSignInRequired, QuotaExceeded, User
+from .email_auth import email_auth_router
+from .live_ai import LiveAI
 from .mail_imap import router as mail_imap_router
 from .mail_oauth import mail_oauth_router
 from .mail_smtp import router as mail_smtp_router
 from .market_pairs import MARKET_SYMBOLS, parse_pair
 from .markets import MarketsService
 from .openrouter import OpenRouterRejected, OpenRouterUnavailable, translate_with_openrouter
-from .settings import Settings
+from .service_activity import ActivityMiddleware, ServiceActivity, flush_activity_periodically
+from .settings import TRANSLATION_TEXT_LIMIT, Settings
 
 Tier = Literal["economy", "standard", "premium"]
 language_code = re.compile(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,3}")
@@ -50,7 +55,7 @@ class GoogleLogin(BaseModel):
 
 class TranslationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    text: str = Field(min_length=1, max_length=12000)
+    text: str = Field(min_length=1, max_length=TRANSLATION_TEXT_LIMIT)
     source: str = Field(default="auto", max_length=30)
     target: str = Field(min_length=2, max_length=30)
     tier: Tier = "standard"
@@ -126,6 +131,7 @@ async def workspace_sync_slot(request: Request):
     try:
         await asyncio.wait_for(slots.acquire(), timeout=1.0)
     except TimeoutError:
+        request.state.operation_outcome = "busy"
         raise HTTPException(503, "workspace_sync_busy", headers={"Retry-After": "2"}) from None
     try:
         yield
@@ -144,6 +150,12 @@ class RequestBodyLimit:
             await self.app(scope, receive, send)
             return
         path = scope.get("path")
+        if path.startswith("/admin/api/"):
+            await self.read_body(scope, receive, send, 12_288, timeout=10)
+            return
+        if path == "/v1/translate":
+            await self.read_body(scope, receive, send, TRANSLATION_TEXT_LIMIT * 12 + 2048)
+            return
         if path == "/v1/assistant":
             await self.read_body(scope, receive, send, 108_000, timeout=15)
             return
@@ -154,6 +166,7 @@ class RequestBodyLimit:
         try:
             await asyncio.wait_for(self.mail_uploads.acquire(), 0.75)
         except TimeoutError:
+            scope.setdefault("state", {})["operation_outcome"] = "busy"
             response = JSONResponse({"detail": "mail_busy"}, status_code=429, headers={"Retry-After": "5"})
             await response(scope, receive, send)
             return
@@ -202,10 +215,11 @@ async def require_user(
     if not credentials or credentials.scheme.lower() != "bearer":
         raise HTTPException(401, "session_required", headers={"WWW-Authenticate": "Bearer"})
     try:
-        user_id = validate_session(credentials.credentials, request.app.state.session_secret)
+        user_id, session_id = validate_session(credentials.credentials, request.app.state.session_secret)
     except jwt.InvalidTokenError:
         raise HTTPException(401, "session_invalid", headers={"WWW-Authenticate": "Bearer"}) from None
-    user = await request.app.state.database.get_user(user_id)
+    database = request.app.state.database
+    user = await (database.get_user_for_email_session(user_id, session_id) if session_id else database.get_user(user_id))
     if not user:
         raise HTTPException(401, "session_invalid", headers={"WWW-Authenticate": "Bearer"})
     return user
@@ -217,12 +231,14 @@ def retry_after_midnight() -> str:
     return str(max(1, int((next_day - now).total_seconds())))
 
 
-async def maintain_assistant_history(database: Database) -> None:
+async def maintain_expiring_data(database: Database, admin_store: AdminStore) -> None:
     while True:
         try:
             await database.purge_assistant_history()
+            await database.purge_email_auth()
+            await admin_store.purge()
         except DatabaseError:
-            logging.getLogger("uvicorn.error").warning("assistant_history_cleanup_failed")
+            logging.getLogger("uvicorn.error").warning("expiring_data_cleanup_failed")
         await asyncio.sleep(15 * 60)
 
 
@@ -239,15 +255,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings()
     session_secret = settings.session_secret.get_secret_value()
     workspace_secret = (settings.workspace_sync_secret.get_secret_value() if settings.workspace_sync_secret else session_secret).encode()
+    activity = ServiceActivity()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         database = Database(settings.database_connection_string())
         try:
             await database.open()
+            admin_store = AdminStore(database)
+            live_ai = LiveAI(settings.ai_settings(), admin_store)
+            await live_ai.read(fresh=True)
             app.state.database = database
             app.state.session_secret = session_secret
-            app.state.translation_slots = asyncio.Semaphore(settings.max_concurrent_translations)
+            app.state.admin_store = admin_store
+            app.state.live_ai = live_ai
+            app.state.started_at = datetime.now(UTC)
             app.state.workspace_sync_slots = asyncio.Semaphore(2)
             async with httpx.AsyncClient(
                 timeout=httpx.Timeout(25, connect=5),
@@ -258,13 +280,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 demo_key = settings.coingecko_demo_api_key
                 app.state.markets = MarketsService(client, demo_key.get_secret_value() if demo_key else None)
                 app.state.assistant_lookups = AssistantLookups(client, app.state.markets)
-                cleanup = asyncio.create_task(maintain_assistant_history(database))
+                cleanup = asyncio.create_task(maintain_expiring_data(database, admin_store))
+                stop = asyncio.Event()
+                flusher = asyncio.create_task(flush_activity_periodically(activity, admin_store, stop))
                 try:
                     yield
                 finally:
+                    stop.set()
                     cleanup.cancel()
                     with suppress(asyncio.CancelledError):
                         await cleanup
+                    await flusher
+                    await activity.flush(admin_store)
         finally:
             await database.close()
 
@@ -272,7 +299,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(mail_oauth_router(settings))
     app.include_router(mail_imap_router)
     app.include_router(mail_smtp_router)
+    app.include_router(email_auth_router(settings))
+    app.include_router(admin_router(settings))
     app.add_middleware(RequestBodyLimit, limit=max(24_576, settings.max_translation_characters * 12 + 2048))
+    app.add_middleware(ActivityMiddleware, activity=activity)
     app.add_middleware(
         CORSMiddleware, allow_origins=settings.origins, allow_methods=["GET", "POST", "PUT"],
         allow_headers=["Authorization", "Content-Type"], expose_headers=["Retry-After"], allow_credentials=False,
@@ -282,6 +312,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def disable_response_cache(request: Request, call_next):
         response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
+        if request.url.path == "/admin" or request.url.path.startswith("/admin/"):
+            response.headers.update(ADMIN_HEADERS)
         return response
 
     @app.exception_handler(RequestValidationError)
@@ -334,6 +366,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/v1/auth/google")
     async def google_login(payload: GoogleLogin, request: Request):
+        if not settings.oauth_client_ids:
+            raise HTTPException(401, "email_sign_in_required")
         try:
             identity = await verify_google_access_token(
                 request.app.state.http, payload.access_token.get_secret_value(), settings.oauth_client_ids
@@ -342,7 +376,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(401, "google_credentials_invalid") from None
         except GoogleAuthUnavailable:
             raise HTTPException(503, "google_unavailable") from None
-        user = await request.app.state.database.upsert_user(identity.subject, identity.email, identity.name)
+        try:
+            user = await request.app.state.database.upsert_user(identity.subject, identity.email, identity.name)
+        except EmailSignInRequired:
+            raise HTTPException(401, "email_sign_in_required") from None
         token = issue_session(user.id, session_secret, settings.session_ttl_minutes)
         return {
             "access_token": token,
@@ -356,8 +393,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return asdict(user)
 
     @app.get("/v1/translation-tiers")
-    async def translation_tiers(_user: Annotated[User, Depends(require_user)]):
-        return {"tiers": [{"id": tier, "model": model} for tier, model in settings.models.items()]}
+    async def translation_tiers(request: Request, _user: Annotated[User, Depends(require_user)]):
+        values = (await request.app.state.live_ai.read()).values
+        return {"tiers": [{"id": tier, "model": model} for tier, model in values.models.items()]}
 
     @app.get("/v1/workspace-sync")
     @app.get("/v2/workspace-sync")
@@ -409,7 +447,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/v1/translate")
     async def translate(payload: TranslationRequest, request: Request, user: Annotated[User, Depends(require_user)]):
-        if not payload.text.strip() or len(payload.text) > settings.max_translation_characters:
+        live_ai = request.app.state.live_ai
+        values = (await live_ai.read()).values
+        if not payload.text.strip() or len(payload.text) > values.max_translation_characters:
             raise HTTPException(422, "invalid_translation_text")
         if (
             (payload.source != "auto" and not language_code.fullmatch(payload.source))
@@ -424,20 +464,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ):
             raise HTTPException(422, "invalid_learning_language")
 
-        slots = request.app.state.translation_slots
+        slots = live_ai.capacity
         try:
-            await asyncio.wait_for(slots.acquire(), timeout=1.0)
+            async with asyncio.timeout(1):
+                await slots.acquire()
         except TimeoutError:
+            request.state.operation_outcome = "busy"
             raise HTTPException(503, "translation_busy", headers={"Retry-After": "2"}) from None
 
-        model = settings.models[payload.tier]
+        model = values.models[payload.tier]
         try:
             await request.app.state.database.reserve_translation(
-                user.id, payload.tier, settings.user_daily_limit, settings.global_daily_limit
+                user.id, payload.tier, values.user_daily_limit, values.global_daily_limit
             )
             result = await translate_with_openrouter(
                 request.app.state.http, settings.openrouter_api_key.get_secret_value(),
-                model, payload.source, payload.target, payload.text, settings.max_output_tokens,
+                model, payload.source, payload.target, payload.text, values.max_output_tokens,
                 notes_language=payload.notes_language,
             )
         except QuotaExceeded as error:
@@ -456,11 +498,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/v1/assistant")
     async def assistant(payload: AssistantRequest, request: Request, user: Annotated[User, Depends(require_user)]):
+        live_ai = request.app.state.live_ai
+        values = (await live_ai.read()).values
+
         async def events():
-            slots = request.app.state.translation_slots
+            slots = live_ai.capacity
             try:
-                await asyncio.wait_for(slots.acquire(), timeout=1.0)
+                async with asyncio.timeout(1):
+                    await slots.acquire()
             except TimeoutError:
+                request.state.operation_outcome = "busy"
                 yield assistant_line({"type": "error", "code": "busy"})
                 return
             database = request.app.state.database
@@ -468,7 +515,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             recording = False
             try:
                 await database.reserve_translation(
-                    user.id, "assistant", settings.user_daily_limit, settings.global_daily_limit
+                    user.id, "assistant", values.user_daily_limit, values.global_daily_limit
                 )
                 if history_id:
                     recording = await persist_assistant_history(database.begin_assistant_request(
@@ -476,13 +523,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     ))
                 stream = stream_assistant(
                     request.app.state.http, settings.openrouter_api_key.get_secret_value(),
-                    settings.openrouter_model_assistant, payload, settings.max_output_tokens,
-                    fallback_model=settings.openrouter_model_assistant_fallback,
+                    values.openrouter_model_assistant, payload, values.max_output_tokens,
+                    fallback_model=values.openrouter_model_assistant_fallback,
                     lookups=request.app.state.assistant_lookups,
                 )
                 answer = []
                 async with aclosing(stream):
                     async for event in stream:
+                        if event["type"] in ("done", "error"):
+                            request.state.operation_outcome = "ok" if event["type"] == "done" else "error"
                         if recording and event["type"] == "delta":
                             answer.append(event["text"])
                         if recording and event["type"] == "done":
@@ -496,10 +545,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                 recording = False
                         yield assistant_line(event)
             except QuotaExceeded:
+                request.state.operation_outcome = "limited"
                 yield assistant_line({"type": "error", "code": "limit"})
             except OpenRouterUnavailable:
+                request.state.operation_outcome = "error"
                 yield assistant_line({"type": "error", "code": "unavailable"})
             except OpenRouterRejected:
+                request.state.operation_outcome = "error"
                 yield assistant_line({"type": "error", "code": "interrupted"})
             finally:
                 slots.release()
