@@ -5,7 +5,8 @@ export const baleChat = `${baleOrigin}/@bam_bmi`;
 export const balePermission = { origins: [`${baleOrigin}/*`] };
 
 // Serialized by Chrome and run in the isolated world on the user’s open chat.
-export function inspectBaleChat(origin, moveToLatest = false, history = false, loadedSince = null) {
+export function inspectBaleChat(origin, moveToLatest = false, history = false, loadedSince = null, scan, deadline) {
+  if (Date.now() > deadline) return { status: "ledgerReadIssue" };
   if (location.origin !== origin || window.top !== window) return { status: "ledgerBaleNeedChat" };
   // Chrome can still expose the previous document after accepting a reload request.
   if (loadedSince !== null && (performance.timeOrigin < loadedSince || document.readyState !== "complete")) {
@@ -22,64 +23,115 @@ export function inspectBaleChat(origin, moveToLatest = false, history = false, l
     return { status: "ledgerBaleNeedChat" };
   }
 
-  if (moveToLatest === true) {
-    const buttons = Array.from(pane.querySelectorAll('[role="button"]')).filter(button => {
-      if (button.closest("[data-sid], #chat_footer, [aria-hidden=true]") || button.getAttribute("aria-disabled") === "true"
+  const messages = Array.from(list.querySelectorAll("[data-sid][data-date]"));
+  if (!history) {
+    // Bale keeps a translated, offscreen control mounted when at the end.
+    // In a hidden tab elementFromPoint can miss even the active control.
+    const viewport = list.getBoundingClientRect();
+    const controls = Array.from(pane.querySelectorAll('[role="button"], button')).filter(button => {
+      if (button.closest("[data-sid], #chat_footer, [aria-hidden=true]") || button.disabled
+        || button.getAttribute("aria-disabled") === "true"
         || !button.querySelector('svg[aria-label="ArrowDown2-icon"] use[href="#bi-ArrowDown2"]')) return false;
       const style = getComputedStyle(button);
-      if (style.visibility !== "visible" || style.opacity === "0") return false;
-      const { left, top, width, height } = button.getBoundingClientRect();
-      return width > 0 && height > 0 && button.contains(document.elementFromPoint(left + width / 2, top + height / 2));
+      return style.visibility === "visible" && style.opacity !== "0" && button.getClientRects().length;
     });
-    if (buttons.length === 1) {
-      buttons[0].click();
-      return { status: "ledgerBaleMoving" };
+    const buttons = controls.filter(button => {
+      const { left, top, width, height } = button.getBoundingClientRect();
+      const x = left + width / 2;
+      const y = top + height / 2;
+      return width > 0 && height > 0 && x >= viewport.left && x <= viewport.right
+        && y >= viewport.top && y <= viewport.bottom;
+    });
+    const reversed = getComputedStyle(list).flexDirection === "column-reverse" || list.scrollTop < 0;
+    const distance = reversed ? Math.abs(list.scrollTop) : list.scrollHeight - list.clientHeight - list.scrollTop;
+    let newest;
+    for (const message of messages) {
+      if (!newest || Number(message.dataset.date) > Number(newest.dataset.date)
+        || (!reversed && message.dataset.date === newest.dataset.date)) newest = message;
+    }
+    const tail = newest?.dataset.sid;
+    const date = Number(newest?.dataset.date);
+    const box = newest?.getBoundingClientRect();
+    const inView = box?.height > 0 && box.bottom > viewport.top && box.top < viewport.bottom;
+    // Keep an unresolved jump in this document's isolated world across checks.
+    // A vanished button plus an unchanged virtual window is still pending.
+    const state = globalThis.easeLedgerBale ??= {};
+    const moving = { status: "ledgerBaleMoving" };
+    const jump = state.jump;
+    const unchanged = jump?.needsRender && tail === jump.tail && date === jump.date;
+    // A previous attempt can leave the same control collapsed without ever
+    // rendering its target. Allow the next check to retry that specific jump.
+    const retry = unchanged && jump.scan !== scan && document.hidden && controls.length === 1;
+    if (buttons.length || distance > 2 || retry) {
+      if (!moveToLatest) return { status: "ledgerBaleLatest" };
+      state.stable = null;
+      const button = retry ? controls[0] : buttons.length === 1 ? buttons[0] : null;
+      if (button && (!jump || jump.scan !== scan || Date.now() - jump.at >= 2000)) {
+        const rect = button.getBoundingClientRect();
+        if (document.hidden || button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2))) {
+          state.jump = { tail, date, scan, at: Date.now(), needsRender: distance <= 2 || inView };
+          button.click();
+        }
+      }
+      if (distance > 2) {
+        list.scrollTo({ top: reversed ? 0 : list.scrollHeight, behavior: "instant" });
+        // The native scroll handler can be held until the next visible frame.
+        list.dispatchEvent(new Event("scroll"));
+      }
+      return moving;
+    }
+    if (!messages.length && !state.jump) return { status: "ledgerBaleNoReceipts" };
+    if (!tail || !Number.isFinite(date) || !inView || unchanged || date < jump?.date
+      || list.closest('[aria-busy="true"]') || list.querySelector('[aria-busy="true"]')) {
+      state.stable = null;
+      return moving;
+    }
+    if (moveToLatest) {
+      // The jump may first render the unread boundary, then the actual tail.
+      const signature = JSON.stringify([tail, date, messages.length, newest.textContent]);
+      const now = Date.now();
+      const prev = state.stable;
+      if (prev?.scan !== scan || prev.signature !== signature || now - prev.last > 1200) {
+        state.stable = { scan, signature, since: now, last: now };
+        return moving;
+      }
+      prev.last = now;
+      if (now - prev.since < 1500) return moving;
+      delete globalThis.easeLedgerBale;
     }
   }
-  const reversed = getComputedStyle(list).flexDirection === "column-reverse" || list.scrollTop < 0;
-  const distance = reversed ? Math.abs(list.scrollTop) : list.scrollHeight - list.clientHeight - list.scrollTop;
-  // The jump control can remain visible after the list reaches the newest messages.
-  if (!history && distance > 2) {
-    if (!moveToLatest) return { status: "ledgerBaleLatest" };
-    list.scrollTo({ top: reversed ? 0 : list.scrollHeight, behavior: "instant" });
-    return { status: "ledgerBaleMoving" };
-  }
   const receipts = [];
-  for (const message of list.querySelectorAll("[data-sid][data-date]")) {
+  for (const message of messages) {
     const lines = Array.from(message.querySelectorAll(".message-block span.p[dir=rtl]"), span => span.textContent.trim());
     if (lines.some(line => line.startsWith("شماره حساب:")) && lines.some(line => line.startsWith("مبلغ:"))) {
       receipts.push({ lines, receivedAt: Number(message.dataset.date) });
     }
   }
-  return { status: "ready", receipts };
+  return { status: "ready", receipts, confirmed: moveToLatest && !history };
 }
 
 export async function readBaleTab(tabId, { moveToLatest = false, history = false, loadedSince = null } = {}) {
-  const inspect = async move => {
+  // Pace probes in the worker, independent of hidden-tab animation frames and timer throttling.
+  const scan = crypto.randomUUID();
+  const deadline = Date.now() + 9000;
+  do {
     let timer;
     try {
       const result = await Promise.race([
         chrome.scripting.executeScript({
-          target: { tabId }, world: "ISOLATED", func: inspectBaleChat, args: [baleOrigin, move, history, loadedSince]
+          target: { tabId }, world: "ISOLATED", func: inspectBaleChat,
+          args: [baleOrigin, moveToLatest, history, loadedSince, scan, deadline]
         }).catch(() => []),
-        new Promise(resolve => { timer = setTimeout(() => resolve(null), 6_000); })
+        new Promise(resolve => { timer = setTimeout(() => resolve(null), Math.min(6000, deadline - Date.now())); })
       ]);
-      if (result === null) return { status: "ledgerReadIssue" };
-      return result[0]?.result ?? { status: "ledgerBaleNeedChat" };
+      if (!result?.[0]?.result || Date.now() > deadline) return { status: "ledgerReadIssue" };
+      const chat = result[0].result;
+      if (chat.status !== "ledgerBaleMoving") return chat;
+      if (!moveToLatest) return { status: "ledgerBaleLatest" };
     } finally { clearTimeout(timer); }
-  };
-  const settle = async chat => {
-    if (chat.status !== "ledgerBaleMoving") return chat;
-    for (let attempt = 0; attempt < 5; attempt++) {
-      await new Promise(resolve => setTimeout(resolve, 350));
-      chat = await inspect(false);
-      if (chat.status !== "ledgerBaleLatest") break;
-    }
-    return chat;
-  };
-  const chat = await settle(await inspect(moveToLatest));
-  if (!moveToLatest || chat.status !== "ledgerBaleLatest") return chat;
-  return settle(await inspect("scroll"));
+    await new Promise(resolve => setTimeout(resolve, 300));
+  } while (Date.now() < deadline);
+  return { status: "ledgerBaleLatest" };
 }
 
 const clean = value => String(value ?? "").replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu, "").trim();

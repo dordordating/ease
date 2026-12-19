@@ -46,6 +46,7 @@ async function findChat(windowId, preferredTabId, { restrict = false, moveToLate
     if (restrict && tab.id !== preferredTabId) continue;
     const chat = await readBaleTab(tab.id, { moveToLatest, history, loadedSince });
     if (chat.status === "ready") return { ...chat, tabId: tab.id, url: tab.url };
+    if (chat.status === "ledgerBaleNoReceipts") return { ...chat, tabId: tab.id };
     if (chat.status === "ledgerBaleRefreshing") refreshing ??= { ...chat, tabId: tab.id };
     if (chat.status === "ledgerBaleLatest") awayFromLatest ??= { ...chat, tabId: tab.id };
     if (chat.status === "ledgerReadIssue") readIssue ??= { ...chat, tabId: tab.id };
@@ -57,7 +58,7 @@ async function readAccounts(windowId, tabId, options) {
   const chat = await findChat(windowId, tabId, { moveToLatest: true, ...options });
   if (chat.status !== "ready") return chat;
   const { accounts, rows } = await normalizeBaleReceipts(chat.receipts);
-  return { status: accounts.length ? "ready" : "ledgerBaleNoReceipts", tabId: chat.tabId, accounts, rows };
+  return { status: accounts.length ? "ready" : "ledgerBaleNoReceipts", tabId: chat.tabId, confirmed: chat.confirmed, accounts, rows };
 }
 
 function previousScanAt(scope, profile) {
@@ -113,11 +114,15 @@ async function scanLedger(scope, profile, scheduledAt) {
     await updateLedgerProfile(scope, { status: "ledgerBankPermission", statementTabId: null });
     return;
   }
+  await updateLedgerProfile(scope, { status: "ledgerWorking" });
+  await notifyView();
   let reading;
   if ((late && !baleReloadAt) || retryReload) reading = await reloadWatchedChat(scope, statementTabId);
   else {
     reading = await readAccounts(undefined, statementTabId, { loadedSince: baleReloadAt ?? null });
-    if (!baleReloadAt && Date.now() - startedAt > nativePeriod + resumeGrace) {
+    if (!baleReloadAt && (Date.now() - startedAt > nativePeriod + resumeGrace
+      || (reading.status === "ledgerBaleNeedChat" && Number.isInteger(statementTabId)
+        && (await chrome.tabs.get(statementTabId).catch(() => null))?.discarded))) {
       reading = await reloadWatchedChat(scope, statementTabId);
     }
   }
@@ -127,13 +132,7 @@ async function scanLedger(scope, profile, scheduledAt) {
     await updateLedgerProfile(scope, { status: reading.status, statementTabId: reading.tabId ?? statementTabId ?? null });
     return;
   }
-  const accountId = profile.account.id;
-  const rows = reading.rows.filter(row => row.accountId === accountId);
-  if (!rows.length) {
-    await updateLedgerProfile(scope, { status: "ledgerAccountUnavailable", statementTabId: reading.tabId });
-    return;
-  }
-  if (await recordLedgerScan(scope, accountId, rows, Date.now(), reading.tabId)) await notifyView();
+  if (await recordLedgerScan(scope, profile.account.id, reading)) await notifyView();
 }
 
 async function dispatch(scope, selectedRow) {
@@ -300,11 +299,11 @@ async function handleLedger(request) {
       const startedAt = Date.now();
       const chat = await readAccounts(windowId, tabId ?? profile.statementTabId);
       if (chat.status !== "ready") return fail(chat.status);
-      const rows = chat.rows.filter(row => row.accountId === profile.account.id);
-      if (!rows.length) return fail("ledgerAccountUnavailable");
+      if (!chat.confirmed) return fail("ledgerBaleLatest");
+      if (!chat.rows.some(row => row.accountId === profile.account.id)) return fail("ledgerAccountUnavailable");
       lastScan = { scope, accountId: profile.account.id, at: startedAt };
       await updateLedgerProfile(scope, { enabled: true, statementTabId: chat.tabId });
-      if (await recordLedgerScan(scope, profile.account.id, rows, Date.now(), chat.tabId)) await notifyView();
+      if (await recordLedgerScan(scope, profile.account.id, chat)) await notifyView();
       await schedule();
       await dispatch(scope);
       break;

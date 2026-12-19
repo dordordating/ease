@@ -149,18 +149,31 @@ export function updateLedgerWebhook(scope, webhook, preferences = {}) {
   });
 }
 
-export function recordLedgerScan(scope, accountId, rows, checkedAt, tabId) {
+export function recordLedgerScan(scope, accountId, reading) {
+  const { tabId, confirmed } = reading;
+  const rows = reading.rows.filter(row => row.accountId === accountId);
   return transaction([profileStore, rowStore, cursorStore], "readwrite", async tx => {
     const profiles = tx.objectStore(profileStore);
     const profile = await valueOf(profiles.get(scope));
     if (profile?.source !== "bale" || !profile.enabled || profile.account?.id !== accountId) return;
+    // Only a confirmed latest-window read may move the clock or enqueue a delivery.
+    // History reads (including manual webhook recovery) never carry that confirmation.
+    if (!confirmed || !rows.length) {
+      profiles.put({ ...profile, statementTabId: tabId, status: confirmed ? "ledgerAccountUnavailable" : "ledgerBaleLatest" });
+      return;
+    }
     const records = tx.objectStore(rowStore);
     const cursors = tx.objectStore(cursorStore);
     const cursorId = `bale:${accountId}`;
     const cursor = await valueOf(cursors.get([scope, cursorId]));
     const boundary = cursor?.gap ?? (cursor?.head.length ? { ids: cursor.head, newestAt: cursor.newestAt } : null);
     const overlap = boundary ? rows.findIndex(row => boundary.ids.includes(row.id)) : -1;
-    const newestAt = rows[0]?.receivedAt;
+    const newestAt = rows[0].receivedAt;
+    if (newestAt < cursor?.newestAt) {
+      profiles.put({ ...profile, statementTabId: tabId, status: "ledgerBaleLatest" });
+      return;
+    }
+    const checkedAt = Date.now();
     const gap = boundary && overlap < 0 && newestAt >= boundary.newestAt ? boundary : null;
     const prior = await Promise.all(rows.map(row => valueOf(records.get([scope, accountId, row.id]))));
     const existing = new Map(prior.filter(Boolean).map(row => [row.id, row]));

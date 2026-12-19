@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<meta charset="utf-8">
+<title>بله | بانک ملی ایران</title>
+<style>
+  body { margin: 0; font: 16px/1.5 sans-serif; background: #e4efee }
+  #chat { position: relative; max-width: 760px; margin: auto }
+  header { padding: 16px; background: white }
+  .verified { color: #008cd2 }
+  #message_list_scroller_id { height: calc(100vh - 80px); overflow-y: auto }
+  .message {  background: white; border-radius: 12px;
+             margin: 8px; padding: 8px; max-width: 360px }
+  span.p { display: block }
+  #jump { position: absolute; bottom: 20px; left: 20px; border-radius: 50%;
+          width: 48px; height: 48px; font-size: 24px }
+  /* The button is laid out but elementFromPoint cannot find it in a hidden tab. */
+  .b_Uhpk:not(.TNVhep) { transform: translateY(150%) }
+  .background #jump { pointer-events: none }
+</style>
+<main id="chat" class="main-section-container">
+  <header aria-label="ChatAppBar">
+    <p style="display:inline">اطلاع‌رسانی بانک ملی ایران</p>
+    <svg width="22" height="22" class="verified"><text y="17">✓</text></svg>
+  </header>
+  <section id="message_list_scroller_id" class="message-list" role="log"></section>
+</main>
+<script>
+  const chat = document.querySelector("#chat");
+  const list = document.querySelector("#message_list_scroller_id");
+  const account = "0101234567890";
+  const fa = text => String(text).replace(/\d/g, d => "۰۱۲۳۴۵۶۷۸۹"[d]);
+  function receipt(number, time, amount, balance, reference) {
+    const message = document.createElement("article");
+    message.className = "message message-block";
+    message.dataset.date = Date.parse("2026-12-19T" + time + ":00+03:30");
+    message.dataset.sid = reference;
+    for (const line of [
+      "رسید بانک ملی ایران",
+      "مبلغ: +" + amount + " ریال",
+      "شماره حساب: " + number,
+      "مانده: " + balance + " ریال",
+      "شماره پیگیری: " + reference,
+      "زمان: " + time + " 1405/09/28"
+    ]) {
+      const field = document.createElement("span");
+      field.className = "p";
+      field.dir = "rtl";
+      field.textContent = fa(line);
+      message.append(field);
+    }
+    return message;
+  }
+  const old = () => receipt(account, "08:40", "120,000", "1,120,000", "410001");
+  const fresh = () => receipt(account, "09:25", "870,000", "1,990,000", "410002");
+  const other = () => receipt("0109999999999", "09:21", "650,000", "8,650,000", "910003");
+
+  const marker = document.createElement("div");
+  marker.dataset.sentryComponent = "SaptaEmptyState";
+  let mode, stage, clicks, wasHidden, visibleAfterHide, latestAt, pending = [];
+  function visibility() {
+    document.body.classList.toggle("background", document.hidden);
+    if (document.hidden) wasHidden = true;
+    else if (wasHidden) visibleAfterHide = true;
+  }
+  document.addEventListener("visibilitychange", visibility);
+  function latest() {
+    stage = "latest";
+    latestAt = Date.now();
+    list.replaceChildren(marker, old(), other(), fresh());
+  }
+  function jumpToLatest(event) {
+    clicks++;
+    if (mode === "stuck") return;
+    event.currentTarget.classList.remove("TNVhep");
+    stage = "jumping";
+    if (mode === "stale") return;
+    pending.push(setTimeout(() => {
+      stage = "intermediate";
+      list.replaceChildren(marker, old(), other());
+      pending.push(setTimeout(latest, 350));
+    }, 650));
+  }
+  function reset(nextMode = "stuck") {
+    pending.forEach(clearTimeout);
+    pending = [];
+    mode = sessionStorage.mode = nextMode;
+    latestAt = null;
+    clicks = 0;
+    wasHidden = visibleAfterHide = false;
+    visibility();
+    document.getElementById("jump")?.remove();
+
+    stage = "old";
+    list.replaceChildren(marker, old());
+    const button = document.createElement("button");
+    button.id = "jump";
+    button.className = "b_Uhpk TNVhep";
+
+    button.setAttribute("role", "button");
+    button.innerHTML = '<svg aria-label="ArrowDown2-icon" width="22" height="22"><use href="#bi-ArrowDown2"/></svg>';
+    button.addEventListener("click", jumpToLatest);
+    chat.append(button);
+    if (mode === "ready" || mode === "baseline") button.classList.remove("TNVhep");
+    if (mode === "ready") latest();
+  }
+  function state() {
+    const button = document.getElementById("jump");
+    const rect = button?.getBoundingClientRect();
+    const hit = rect ? button.contains(document.elementFromPoint(
+      rect.x + rect.width / 2, rect.y + rect.height / 2)) : null;
+    return {
+      mode, stage, clicks, latestAt, visibleAfterHide, hidden: document.hidden, hit,
+      gap: list.scrollHeight - list.clientHeight - list.scrollTop,
+      ids: Array.from(list.querySelectorAll("[data-sid]"), node => node.dataset.sid)
+    };
+  }
+  window.fixture = { reset, state };
+  reset(sessionStorage.mode || "baseline");
+</script>
+</html>
