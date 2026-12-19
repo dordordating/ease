@@ -8,12 +8,40 @@ export const accountStorageKey = "easeGoogleAccount";
 export const emailReauthKey = "easeEmailReauth";
 export const emailChallengeKey = "easeEmailChallenge";
 const guestImportKey = "easeGuestWorkspaceImported";
+const workspaceKeys = [storageKey, workspaceOwnerKey, accountStorageKey];
+let pendingWorkspace = Promise.resolve();
 
 const workspaceCache = (mode, operation) => workspaceStore("ease-workspace-accounts", "workspaces", mode, operation);
 export const emailSessionStore = (mode, operation) => workspaceStore("ease-email-sessions", "sessions", mode, operation);
 
 export async function getWorkspaceAccount() {
   return (await chrome.storage.local.get(accountStorageKey))[accountStorageKey] ?? null;
+}
+
+export function queueWorkspace(operation) {
+  const result = pendingWorkspace.then(async () => {
+    await activateWorkspaceAccount();
+    return operation();
+  });
+  pendingWorkspace = result.catch(() => {});
+  return result;
+}
+
+export async function readActiveWorkspace() {
+  const read = async () => {
+    const stored = await chrome.storage.local.get(workspaceKeys);
+    const owner = stored[workspaceOwnerKey];
+    if (owner === (stored[accountStorageKey]?.id ?? null)) return { owner, workspace: stored[storageKey] };
+    return null;
+  };
+  const active = await read();
+  if (active) return active;
+  // Wait for ownership and the corresponding workspace to be committed together.
+  return queueWorkspace(async () => {
+    const ready = await read();
+    if (!ready) throw new Error("Workspace account unavailable");
+    return ready;
+  });
 }
 
 export function workspaceStore(databaseName, storeName, mode, operation) {

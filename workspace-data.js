@@ -16,7 +16,8 @@ export const modules = [
   { id: "flashcards", icon: "flashcards", color: "#82b9ac", released: true },
   { id: "todo", icon: "todo", color: "#a0c98b", released: true },
   { id: "spaces", icon: "spaces", color: "#a999f5", released: true },
-  { id: "shopping", icon: "shopping", color: "#69c49b", released: true }
+  { id: "shopping", icon: "shopping", color: "#69c49b", released: true },
+  { id: "ledger", icon: "ledger-card", color: "#78b6e0", released: true }
 ];
 
 const releasedModulesById = new Map(modules.filter(({ released }) => released).map((module) => [module.id, module]));

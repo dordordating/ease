@@ -1,11 +1,12 @@
 {
   "manifest_version": 3,
   "name": "Ease",
-  "version": "0.4.60",
+  "version": "0.4.86",
   "description": "A fast, customizable workspace for everyday browser tasks.",
   "minimum_chrome_version": "116",
   "permissions": [
     "storage",
+    "unlimitedStorage",
     "sidePanel",
     "clipboardWrite",
     "identity",
@@ -28,6 +29,7 @@
     "https://snappshop.ir/*",
     "https://www.snappshop.ir/*",
     "https://web.mydigipay.com/*",
+    "https://web.bale.ai/*",
     "https://*/*"
   ],
   "action": {

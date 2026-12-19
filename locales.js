@@ -2,6 +2,7 @@ import { homeMessages } from "./home-locales.js";
 import { shoppingMessages } from "./shopping-locales.js";
 import { purchaseMessages } from "./shopping-purchase-locales.js";
 import { emailMessages } from "./email-locales.js";
+import { ledgerMessages } from "./ledger-locales.js";
 
 export const localeNames = Object.freeze({
   en: "English",
@@ -26,7 +27,8 @@ export function translate(locale, key, values = {}) {
   const shopping = shoppingMessages[locale] ?? shoppingMessages.en;
   const purchase = purchaseMessages[locale] ?? purchaseMessages.en;
   const message = Object.hasOwn(catalog, key) ? catalog[key]
-    : Object.hasOwn(emailMessages.en, key) ? (emailMessages[locale] ?? emailMessages.en)[key]
+    : Object.hasOwn(ledgerMessages.en, key) ? (ledgerMessages[locale] ?? ledgerMessages.en)[key]
+      : Object.hasOwn(emailMessages.en, key) ? (emailMessages[locale] ?? emailMessages.en)[key]
       : Object.hasOwn(home, key) ? home[key] : Object.hasOwn(shopping, key) ? shopping[key]
       : Object.hasOwn(purchase, key) ? purchase[key] : (purchaseMessages.en[key] ?? fallback);
   return message.replace(/\{(\w+)\}/g, (placeholder, name) => (

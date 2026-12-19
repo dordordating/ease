@@ -31,10 +31,31 @@ export function paintBrand(canvas, palette) {
   return context;
 }
 
-export async function setToolbarBrand(palette) {
+let toolbarAppearance;
+
+export async function setToolbarBrand(palette, marker = "") {
+  const appearance = `${palette}:${marker}`;
+  if (appearance === toolbarAppearance) return;
   const imageData = Object.fromEntries([16, 32].map((size) => {
     const canvas = new OffscreenCanvas(size, size);
-    return [size, paintBrand(canvas, palette).getImageData(0, 0, size, size)];
+    const context = paintBrand(canvas, palette);
+    if (marker) {
+      const width = marker === "ON" ? 78 : 42;
+      context.beginPath();
+      context.roundRect(126 - width, 79, width, 47, 10);
+      context.fillStyle = marker === "ON" ? "#157248" : "#985714";
+      context.fill();
+      context.lineWidth = 3;
+      context.strokeStyle = "#fff";
+      context.stroke();
+      context.fillStyle = "#fff";
+      context.font = "bold 37px sans-serif";
+      context.textAlign = "center";
+      context.textBaseline = "middle";
+      context.fillText(marker, 126 - width / 2, 103);
+    }
+    return [size, context.getImageData(0, 0, size, size)];
   }));
   await chrome.action.setIcon({ imageData });
+  toolbarAppearance = appearance;
 }

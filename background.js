@@ -3,7 +3,6 @@ import {
   themes, toolsWelcomeKey, translatorEngines, workspaceZoomLevels
 } from "./workspace-data.js";
 import { localeNames, translate } from "./locales.js";
-import { setToolbarBrand } from "./brand.js";
 import { changeCalendarPreferences, saveCalendarEvent, setCalendarHoliday } from "./calendar-store.js";
 import { registerCalendarReminderHandlers } from "./calendar-reminders.js";
 import { registerMarketAlertHandlers } from "./markets-alerts.js";
@@ -27,6 +26,7 @@ import { registerTodoHandlers } from "./todo-background.js";
 import { forgetSpaceWindow, registerSpaceHandlers } from "./spaces-browser.js";
 import { registerSpaceOmnibox } from "./spaces-omnibox.js";
 import { registerShoppingHandlers } from "./shopping-background.js";
+import { registerLedgerHandlers } from "./ledger-background.js";
 import { updateShopping } from "./shopping-store.js";
 import { stageShoppingPurchase } from "./shopping-purchases.js";
 import { updateSpaces } from "./spaces-store.js";
@@ -34,7 +34,7 @@ import { taskAction } from "./todo-store.js";
 import { registerTranslatorSelectionHandlers } from "./translator-selection.js";
 import { registerTranslationHistoryHandlers } from "./translation-history-store.js";
 import { registerWorkspaceSyncHandlers } from "./workspace-sync.js";
-import { activateWorkspaceAccount, workspaceOwnerKey } from "./workspace-accounts.js";
+import { queueWorkspace, workspaceOwnerKey } from "./workspace-accounts.js";
 import {
   configureInlineTranslator, injectInlineTranslatorOnOpenTabs, registerTranslatorSiteHandlers,
   requestInlineTranslatorPermission
@@ -48,7 +48,6 @@ import {
   readVaultSessions, reserveVaultPinAttempt, unlockVaultSession, vaultExpiryAlarm, vaultPinRetryAt, vaultPolicyFor
 } from "./vault-session.js";
 
-let pendingWrite = Promise.resolve();
 registerEaseSessionHandlers();
 registerEmailAccountHandlers(queueWorkspace, fromWorkspacePage);
 registerAssistantSourceHandlers();
@@ -63,26 +62,14 @@ registerTodoHandlers(queueWorkspace);
 registerSpaceHandlers(queueWorkspace);
 registerSpaceOmnibox();
 registerShoppingHandlers(queueWorkspace, fromWorkspacePage);
+registerLedgerHandlers(fromWorkspacePage);
 registerMarketAlertHandlers();
 registerMailHandlers();
 registerWorkspaceSyncHandlers(queueWorkspace);
 
-function queueWorkspace(operation) {
-  const result = pendingWrite.then(async () => {
-    await activateWorkspaceAccount();
-    return operation();
-  });
-  pendingWrite = result.catch(() => {});
-  return result;
-}
-
 const syncAlarm = "ease-calendar-sync";
 async function initializeBrowser() {
-  const { palette } = await readWorkspace();
-  await Promise.all([
-    setToolbarBrand(palette),
-    chrome.alarms.create(syncAlarm, { periodInMinutes: 60 })
-  ]);
+  await chrome.alarms.create(syncAlarm, { periodInMinutes: 60 });
 }
 
 chrome.runtime.onInstalled?.addListener(async ({ reason } = {}) => {
@@ -90,11 +77,6 @@ chrome.runtime.onInstalled?.addListener(async ({ reason } = {}) => {
   await initializeBrowser().catch(() => {});
 });
 chrome.runtime.onStartup?.addListener(() => { initializeBrowser().catch(() => {}); });
-chrome.storage.onChanged.addListener(({ [storageKey]: change }, area) => {
-  if (area === "local" && change?.newValue?.palette && change.newValue.palette !== change.oldValue?.palette) {
-    setToolbarBrand(change.newValue.palette).catch(() => {});
-  }
-});
 chrome.alarms?.onAlarm.addListener((alarm) => {
   if (alarm.name === vaultExpiryAlarm) {
     queueWorkspace(readVaultSessions).catch(() => {});

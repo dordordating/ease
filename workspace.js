@@ -27,6 +27,9 @@ import { takeTranslatorSelection, translatorSelectionKey } from "./translator-se
 import { renderTranslatorSites } from "./translator-sites-ui.js";
 import { readTranslationHistory, translationHistoryKey, translationHistoryMessage } from "./translation-history-store.js";
 import { renderShopping } from "./shopping.js";
+import { ledgerFormats, renderLedger } from "./ledger.js";
+import { ledgerScope, ledgerUpdateKey, searchLedger } from "./ledger-store.js";
+import { ledgerMessage } from "./ledger-webhook.js";
 import { shoppingMessage } from "./shopping-background.js";
 import { shoppingNotificationPermission } from "./shopping-digikala.js";
 import { restoreShopping, shoppingObservationKey, shoppingProductUrl, shoppingReadErrors } from "./shopping-store.js";
@@ -121,6 +124,8 @@ let shoppingOwner = null;
 let shoppingObservations = {};
 let shoppingPurchases;
 let shoppingPayment;
+let ledgerController;
+let ledgerLocale;
 let mailAccounts = [];
 let mailController;
 let mailLocale;
@@ -130,6 +135,7 @@ let pendingMailReply;
 const translatorDraft = {};
 let translatorAccountId = null;
 let workspaceInitialized = false;
+let initialWorkspaceTab;
 let providerEvents = [];
 let refreshVersion = 0;
 let accountRefresh;
@@ -525,7 +531,7 @@ function startVaultTimer() {
   }, expiration - now);
 }
 
-async function refreshWorkspace(raw, initialTab) {
+async function refreshWorkspace(raw) {
   const version = ++workspaceReadVersion;
   try {
     const snapshot = raw ?? await readWorkspace();
@@ -548,7 +554,10 @@ async function refreshWorkspace(raw, initialTab) {
     }
     if (version !== workspaceReadVersion) return;
     workspace = next;
-    if (initialTab) activePage = next.home?.start === "home" || !savedTabAvailable(initialTab, next) ? home.id : initialTab;
+    if (initialWorkspaceTab) {
+      activePage = next.home?.start === "home" || !savedTabAvailable(initialWorkspaceTab, next) ? home.id : initialWorkspaceTab;
+      initialWorkspaceTab = undefined;
+    }
     clearExpiredDialog();
     render();
     startVaultTimer();
@@ -1003,8 +1012,9 @@ ${t("folderContextHint")}`;
 
 function renderLibrary() {
   const body = node("div");
+  const available = modules.filter(({ id }) => moduleAvailable(id, workspace.locale));
   const switcher = renderModuleLibrary(body, {
-    t, icon, modules: modules.filter(({ id }) => moduleAvailable(id, workspace.locale)), tabs: workspace.tabs, layout: workspace.libraryLayout,
+    t, icon, modules: available, tabs: workspace.tabs, layout: workspace.libraryLayout,
     onLayout: (libraryLayout) => mutate("preferences", { libraryLayout }),
     async onToggle(id) {
       const enabled = !workspace.tabs.includes(id);
@@ -1341,23 +1351,38 @@ function renderSearch() {
   };
   const results = searchWorkspaceModules(query, workspace.locale, [...sources, history, { id: "commands", label: "commands", entries: commands }]);
   results.forEach(renderSearchGroup);
-  const noResults = () => { if (!results.length) emptyState(t("emptySearch"), t("emptySearchHint"), "search"); };
   const account = translatorAccountId;
-  if (!account) return noResults();
   const { locale } = workspace;
   const controller = new AbortController();
   assistantHistorySearch = controller;
-  findAssistantHistory(account, query, locale, controller.signal).then(matches => {
+  const historyRequest = account ? findAssistantHistory(account, query, locale, controller.signal) : Promise.resolve([]);
+  const format = ledgerFormats(locale, workspaceDateLocale(), t);
+  const ledgerRequest = savedTabAvailable("ledger") ? chrome.runtime.sendMessage({ type: ledgerMessage, action: "view" })
+    .then(({ profile } = {}) => profile?.account
+      ? searchLedger(profile.scope, profile.account.id, query, format) : []) : Promise.resolve([]);
+  Promise.allSettled([historyRequest, ledgerRequest]).then(([historyResult, ledgerResult]) => {
     if (controller.signal.aborted) return;
-    if (!matches.length) return noResults();
-    renderSearchGroup({
+    const matches = historyResult.value ?? [];
+    const transactions = ledgerResult.value ?? [];
+    if (matches.length) renderSearchGroup({
       id: "assistant-history", label: "assistantHistory", icon: "history",
       entries: matches.map(({ id, prompt, answer }) => ({
         id: `assistant-history-result-${id}`, title: prompt, detail: answer.slice(0, 180).toWellFormed(),
         open: () => openHomeHistory(id)
       }))
     });
-  }, () => { if (!controller.signal.aborted) noResults(); });
+    if (transactions.length) renderSearchGroup({
+      id: "ledger", label: "ledger", icon: "ledger-card",
+      entries: transactions.map(row => ({ title: row.operation, icon: row.direction,
+        detail: `${format.types[row.direction]} · ${format.amounts.format(row.amount)} ${t("ledgerRial")} · ${format.dates.format(row.occurredAt)}`,
+        open() {
+          switchTo("ledger", false);
+          ledgerController?.open(row.id).catch(() => reportError("ledgerUnavailable"));
+        }
+      }))
+    });
+    if (!results.length && !matches.length && !transactions.length) emptyState(t("emptySearch"), t("emptySearchHint"), "search");
+  });
 }
 
 function render() {
@@ -1433,6 +1458,10 @@ function render() {
     shoppingController.update(shoppingViewState());
     return;
   }
+  if (!query && activePage === "ledger" && ledgerController && ledgerLocale === dateLocale) {
+    ledgerController.refresh();
+    return;
+  }
   if (!query && activePage === "mail" && mailController && mailLocale === dateLocale && !pendingMailReply) {
     mailController.update(mailAccounts);
     return;
@@ -1459,6 +1488,7 @@ function render() {
   marketsController = undefined;
   shoppingController?.dispose();
   shoppingController = undefined;
+  ledgerController = undefined;
   mailController?.dispose();
   mailController = undefined;
   calendarController = undefined;
@@ -1662,6 +1692,13 @@ function render() {
       heading, historyButton, refreshButton, notifyButton, purchaseSettings, askAssistant: askAboutWatch,
       openMenu: (anchor, populate) => openWorkspaceMenu(anchor, undefined, t("shoppingActions"), populate)
     });
+  } else if (activePage === "ledger") {
+    const settingsButton = button(t("ledgerSettings"), "icon-button", { symbol: "ledger-settings", iconOnly: true });
+    settingsButton.id = "ledger-settings";
+    section(t("ledger"), undefined, settingsButton);
+    ledgerLocale = dateLocale;
+    ledgerController = renderLedger(view, { node, button, glyph, t, locale: workspace.locale, dateLocale,
+      settingsButton, windowId: () => currentWindowId, editor, openEditor, reportError });
   } else if (activePage === "mail") {
     const mailSettings = button(t("mailAccounts"), "icon-button", { symbol: "mail-settings", iconOnly: true });
     mailSettings.id = "mail-settings-button";
@@ -3317,6 +3354,7 @@ async function removeSnippet(snippet) {
 
 window.addEventListener("focus", readWorkspaceShortcuts);
 window.addEventListener("focus", refreshCalendarDay);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) ledgerController?.refresh(); });
 window.addEventListener("focus", () => {
   if (workspace.folders.some(({ protected: enabled }) => enabled)) refreshWorkspace();
 });
@@ -3457,6 +3495,8 @@ chrome.storage.onChanged.addListener((changes, area) => {
   }
   if (changes[workspaceOwnerKey]) {
     shoppingOwner = changes[workspaceOwnerKey].newValue ?? null;
+    ledgerController?.reset(ledgerScope(shoppingOwner));
+    if (query && savedTabAvailable("ledger")) render();
     const owner = shoppingOwner;
     shoppingObservations = {};
     shoppingPurchases = undefined;
@@ -3468,6 +3508,10 @@ chrome.storage.onChanged.addListener((changes, area) => {
         refreshShoppingView();
       }
     }).catch(() => {});
+  }
+  if (changes[ledgerUpdateKey]) {
+    if (query && savedTabAvailable("ledger")) render();
+    else ledgerController?.refresh();
   }
   const shoppingChange = changes[shoppingObservationKey(shoppingOwner)];
   const purchaseChange = changes[shoppingPurchaseKey(shoppingOwner)];
@@ -3539,7 +3583,8 @@ if (inMailReader) {
   initialMailReference = reader.reference;
   mailReaderDraftKey = reader.draftKey;
 }
-await refreshWorkspace(undefined, !inMailReader && initialTranslationSelection === null ? lastWorkspaceTab : undefined);
+if (!inMailReader && initialTranslationSelection === null) initialWorkspaceTab = lastWorkspaceTab;
+await refreshWorkspace();
 workspaceInitialized = true;
 if (!inMailReader) refreshMailSnapshot();
 sendWorkspaceSync("wake").catch(() => {});
